@@ -3,7 +3,7 @@
 <div align="center">
 
 ![AURORA Logo](https://img.shields.io/badge/AURORA-Spot%20Nexus-blue?style=for-the-badge&logo=bitcoin&logoColor=white)
-
+Setup branch for Devin
 **Professional Binance Spot Trading Bot**
 
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
