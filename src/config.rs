@@ -123,6 +123,14 @@ pub struct BotCfg {
     pub max_drawdown_pct: f64,
     #[serde(default = "default_max_exposure_pct")]
     pub max_exposure_pct: f64,
+
+    /// Per-symbol trade cap (default 4).
+    #[serde(default = "default_max_trades_per_symbol")]
+    pub max_trades_per_symbol: u32,
+
+    /// Minimum hold time in minutes (default 5, unless SL hit).
+    #[serde(default = "default_min_hold_minutes")]
+    pub min_hold_minutes: u32,
 }
 
 fn default_dry_run() -> bool {
@@ -499,6 +507,10 @@ fn default_max_consecutive_losses() -> u32 { 3 }
 fn default_circuit_breaker_duration_mins() -> u64 { 60 }
 fn default_max_drawdown_pct() -> f64 { 5.0 }
 fn default_max_exposure_pct() -> f64 { 30.0 }
+
+// Trade activity control defaults
+fn default_max_trades_per_symbol() -> u32 { 4 }
+fn default_min_hold_minutes() -> u32 { 5 }
 
 pub fn load_config(path: &str) -> anyhow::Result<Config> {
     let raw = std::fs::read_to_string(path)?;

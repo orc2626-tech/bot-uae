@@ -328,6 +328,34 @@ pub struct BotRuntime {
     #[serde(default)]
     pub last_reset_day_utc: String,
 
+    // Per-symbol trade counts today (for per-symbol cap enforcement).
+    #[serde(default)]
+    pub trades_today_by_symbol: HashMap<String, u32>,
+
+    // Trades remaining until daily cap (account-wide).
+    #[serde(default)]
+    pub trades_remaining: u32,
+
+    // Per-symbol cap (default 4).
+    #[serde(default)]
+    pub max_trades_per_symbol: u32,
+
+    // Cooldown state (exposed for UI).
+    #[serde(default)]
+    pub cooldown_active: bool,
+    #[serde(default)]
+    pub cooldown_until_ms: i64,
+
+    // Current blocked reason (why no trade right now).
+    #[serde(default)]
+    pub blocked_reason: String,
+
+    // Hold time constraints (minutes).
+    #[serde(default)]
+    pub min_hold_minutes: u32,
+    #[serde(default)]
+    pub max_hold_minutes: u32,
+
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

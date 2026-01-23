@@ -402,6 +402,12 @@ async fn main() -> anyhow::Result<()> {
     st.runtime.max_trades_per_day = cfg.bot.max_trades_per_day;
     st.runtime.min_seconds_between_entries = cfg.bot.min_seconds_between_entries;
     st.runtime.max_open_positions = cfg.bot.max_open_positions;
+    
+    // Trade activity control: per-symbol cap and hold time constraints
+    st.runtime.max_trades_per_symbol = cfg.bot.max_trades_per_symbol;
+    st.runtime.min_hold_minutes = cfg.bot.min_hold_minutes;
+    st.runtime.max_hold_minutes = cfg.bot.max_hold_minutes;
+    st.runtime.trades_remaining = cfg.bot.max_trades_per_day; // starts at max
 
     // Holding-awareness runtime settings (exposed & mutable via UI)
     st.runtime.holding_awareness_enabled = cfg.bot.holding_awareness_enabled;
@@ -557,6 +563,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Blocker statistics task (1 Hz): record FIRST blocker per symbol once per second.
+    // Now uses decide_with_gates for full session/risk/order_flow gating.
     {
         let cfg2 = cfg.clone();
         let app2 = app.clone();
@@ -564,24 +571,36 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 let now_ms = Utc::now().timestamp_millis();
                 // clone a minimal snapshot
-                let (rt, markets) = {
+                let (rt, markets, session, risk, order_flow) = {
                     let s = app2.read().await;
-                    (s.runtime.clone(), s.markets.clone())
+                    (s.runtime.clone(), s.markets.clone(), s.session.clone(), s.risk.clone(), s.order_flow.clone())
                 };
 
                 let mut blockers: HashMap<String, String> = HashMap::new();
+                let mut first_blocker: Option<String> = None;
                 for sym in &cfg2.bot.symbols {
                     let Some(m) = markets.get(sym) else { continue; };
-                    let blocker = match crate::strategy::decide(&cfg2, &rt, m) {
+                    let of = order_flow.get(sym);
+                    let blocker = match crate::strategy::decide_with_gates(&cfg2, &rt, m, &session, &risk, of, now_ms) {
                         crate::strategy::Decision::TryBuy(_sig) => "PASS".to_string(),
                         crate::strategy::Decision::NoTrade { reason } => blocker_key_from_reason(&reason),
                     };
+                    if first_blocker.is_none() && blocker != "PASS" {
+                        first_blocker = Some(blocker.clone());
+                    }
                     blockers.insert(sym.clone(), blocker);
                 }
 
                 // single write section: update markets.primary_blocker + per_symbol_debug + rolling counts
                 {
                     let mut s = app2.write().await;
+                    
+                    // Update runtime blocked_reason with first blocker found
+                    s.runtime.blocked_reason = first_blocker.unwrap_or_default();
+                    
+                    // Update trades_remaining
+                    s.runtime.trades_remaining = s.runtime.max_trades_per_day.saturating_sub(s.runtime.trades_today);
+                    
                     for (sym, blocker) in blockers.iter() {
                         if let Some(mm) = s.markets.get_mut(sym) {
                             mm.primary_blocker = blocker.clone();
