@@ -3,11 +3,23 @@
     AURORA Spot Nexus - Windows LIVE Trading Setup & Launch
 .DESCRIPTION
     Enables LIVE trading ONLY when ALL required gates are explicitly set.
-    REQUIRES: AURORA_LIVE_OK=YES, AURORA_LIVE=YES, DRY_RUN=false
+    REQUIRES: AURORA_LIVE_OK=YES, AURORA_LIVE=YES, dry_run=false in config.toml
+    
+    SAFETY FEATURES:
+    - Validates config.toml has dry_run=false (refuses if dry_run=true)
+    - Validates NO testnet URLs in config.toml
+    - Runs --check-binance before starting
+    - Requires explicit "CONFIRM LIVE" from user
+    - Never prints API keys/secrets
 .NOTES
     Author: AURORA Team
-    Version: 1.0.0
+    Version: 2.0.0
     WARNING: This script enables REAL trading with REAL money!
+    
+    LIVE ENDPOINTS (hardcoded - never testnet):
+    - REST: https://api.binance.com
+    - WS Market: wss://stream.binance.com:9443
+    - WS API: wss://ws-api.binance.com:443/ws-api/v3
 #>
 
 param(
@@ -37,9 +49,71 @@ Write-Danger "WARNING: LIVE TRADING WITH REAL MONEY!"
 Write-Host ""
 
 # ============================================
-# STEP 1: Verify ALL Required Gates
+# STEP 1: Verify config.toml Settings
 # ============================================
-Write-Status "Verifying LIVE trading gates..."
+Write-Status "Validating config.toml for LIVE mode..."
+
+$configPath = "$PSScriptRoot\config.toml"
+if (-not (Test-Path $configPath)) {
+    Write-Error "config.toml not found at: $configPath"
+    exit 1
+}
+
+$configContent = Get-Content $configPath -Raw
+
+# Check dry_run setting - MUST be false for LIVE
+if ($configContent -match 'dry_run\s*=\s*true') {
+    Write-Host ""
+    Write-Danger "FATAL: config.toml has dry_run=true"
+    Write-Host ""
+    Write-Host "LIVE mode requires dry_run=false in config.toml" -ForegroundColor Red
+    Write-Host "Edit config.toml and set: dry_run = false" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Warning "This is a safety feature to prevent accidental LIVE trading."
+    Write-Warning "You must explicitly set dry_run=false to enable LIVE mode."
+    Write-Host ""
+    exit 1
+}
+
+if ($configContent -match 'dry_run\s*=\s*false') {
+    Write-Success "CONFIG: dry_run=false (LIVE mode enabled in config)"
+} else {
+    Write-Warning "CONFIG: dry_run setting not found - defaulting to true (safe)"
+    Write-Host ""
+    Write-Danger "LIVE mode requires explicit dry_run=false in config.toml"
+    exit 1
+}
+
+# Check for testnet URLs - FORBIDDEN in LIVE mode
+$testnetPatterns = @("testnet", "vision", "sandbox", "paper", "demo", "mock")
+$foundTestnet = $false
+foreach ($pattern in $testnetPatterns) {
+    if ($configContent -match $pattern) {
+        Write-Error "TESTNET DETECTED: config.toml contains '$pattern'"
+        $foundTestnet = $true
+    }
+}
+
+if ($foundTestnet) {
+    Write-Host ""
+    Write-Danger "FATAL: TESTNET URLs DETECTED IN config.toml"
+    Write-Host ""
+    Write-Host "LIVE mode FORBIDS testnet/sandbox URLs." -ForegroundColor Red
+    Write-Host "Ensure config.toml uses ONLY production endpoints:" -ForegroundColor Yellow
+    Write-Host "  rest_base = `"https://api.binance.com`"" -ForegroundColor White
+    Write-Host "  market_ws_base = `"wss://stream.binance.com:9443`"" -ForegroundColor White
+    Write-Host "  ws_api_base = `"wss://ws-api.binance.com:443/ws-api/v3`"" -ForegroundColor White
+    Write-Host ""
+    exit 1
+}
+
+Write-Success "CONFIG: No testnet URLs detected (production endpoints only)"
+Write-Host ""
+
+# ============================================
+# STEP 2: Verify ALL Required Environment Gates
+# ============================================
+Write-Status "Verifying LIVE trading environment gates..."
 
 $gatesPassed = $true
 $gateErrors = @()
@@ -87,7 +161,7 @@ if ($live -ne "YES") {
 Write-Host ""
 
 # ============================================
-# STEP 2: Refuse to Start if Gates Failed
+# STEP 3: Refuse to Start if Gates Failed
 # ============================================
 if (-not $gatesPassed) {
     Write-Host ""
@@ -108,7 +182,7 @@ if (-not $gatesPassed) {
 }
 
 # ============================================
-# STEP 3: Final Confirmation
+# STEP 4: Final Confirmation
 # ============================================
 if (-not $Force) {
     Write-Host ""
@@ -137,7 +211,7 @@ if (-not $Force) {
 }
 
 # ============================================
-# STEP 4: Check Prerequisites
+# STEP 5: Check Prerequisites
 # ============================================
 if (-not $SkipPrereqs) {
     Write-Status "Checking prerequisites..."
@@ -198,17 +272,42 @@ if (-not $SkipPrereqs) {
 }
 
 # ============================================
-# STEP 5: Check Binance Connectivity
+# STEP 6: Run --check-binance (Comprehensive Validation)
 # ============================================
-Write-Status "Checking Binance connectivity (required for LIVE)..."
+Write-Status "Running comprehensive Binance connectivity check..."
+Write-Host ""
+
+Push-Location $PSScriptRoot
+
+try {
+    # Run the built-in --check-binance command
+    cargo run --release -- --check-binance 2>&1 | ForEach-Object { Write-Host $_ }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Binance connectivity check failed"
+        Pop-Location
+        exit 1
+    }
+} catch {
+    Write-Error "Failed to run --check-binance: $($_.Exception.Message)"
+    Pop-Location
+    exit 1
+}
+
+Pop-Location
+Write-Host ""
+
+# ============================================
+# STEP 7: Additional Binance Connectivity Verification
+# ============================================
+Write-Status "Verifying Binance LIVE endpoints directly..."
 
 try {
     $pingResult = Invoke-RestMethod -Uri "https://api.binance.com/api/v3/ping" -Method Get -TimeoutSec 10
-    Write-Success "Binance API ping: OK"
+    Write-Success "Binance LIVE API ping: OK"
 } catch {
     if ($_.Exception.Response.StatusCode -eq 451) {
         Write-Error "Binance blocked (HTTP 451) - Your region/IP is restricted"
-        Write-Warning "LIVE trading is NOT possible from this location"
+        Write-Danger "LIVE trading is NOT possible from this location"
         Write-Warning "You may need a VPN or different network"
     } else {
         Write-Error "Binance API unreachable: $($_.Exception.Message)"
@@ -227,7 +326,7 @@ try {
 Write-Host ""
 
 # ============================================
-# STEP 6: Build Backend
+# STEP 8: Build Backend
 # ============================================
 if (-not $DashboardOnly) {
     Write-Status "Building Rust backend..."
@@ -253,7 +352,7 @@ if (-not $DashboardOnly) {
 }
 
 # ============================================
-# STEP 7: Install Dashboard Dependencies
+# STEP 9: Install Dashboard Dependencies
 # ============================================
 if (-not $BackendOnly) {
     Write-Status "Installing dashboard dependencies..."
@@ -279,7 +378,7 @@ if (-not $BackendOnly) {
 }
 
 # ============================================
-# STEP 8: Create .env for Dashboard
+# STEP 10: Create .env for Dashboard
 # ============================================
 if (-not $BackendOnly) {
     Write-Status "Configuring dashboard environment..."
@@ -292,7 +391,7 @@ if (-not $BackendOnly) {
 }
 
 # ============================================
-# STEP 9: Launch Backend (LIVE MODE)
+# STEP 11: Launch Backend (LIVE MODE)
 # ============================================
 if (-not $DashboardOnly) {
     Write-Status "Starting backend in LIVE mode..."
@@ -328,7 +427,7 @@ if (-not $DashboardOnly) {
 }
 
 # ============================================
-# STEP 10: Launch Dashboard
+# STEP 12: Launch Dashboard
 # ============================================
 if (-not $BackendOnly) {
     Write-Status "Starting dashboard..."
@@ -345,7 +444,7 @@ if (-not $BackendOnly) {
 }
 
 # ============================================
-# STEP 11: Summary
+# STEP 13: Summary
 # ============================================
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Red

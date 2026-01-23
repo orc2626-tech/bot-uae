@@ -321,6 +321,52 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg = load_config("config.toml")?;
 
+    // =========================================================================
+    // LIVE ACCOUNT HARDENING: Validate endpoints and perform reality checks
+    // =========================================================================
+    
+    // CRITICAL: Check for testnet URLs in LIVE mode - PANIC if detected
+    if let Err(e) = validate_live_endpoints(&cfg) {
+        eprintln!();
+        eprintln!("╔══════════════════════════════════════════════════════════════════╗");
+        eprintln!("║  FATAL ERROR: TESTNET DETECTED IN LIVE MODE                      ║");
+        eprintln!("╠══════════════════════════════════════════════════════════════════╣");
+        eprintln!("║  {}  ", e);
+        eprintln!("╚══════════════════════════════════════════════════════════════════╝");
+        eprintln!();
+        panic!("TESTNET_FORBIDDEN_IN_LIVE: {}", e);
+    }
+    
+    // Check if LIVE mode is being requested
+    let live_ok_env = std::env::var("AURORA_LIVE_OK").unwrap_or_default() == "YES";
+    let live_env = std::env::var("AURORA_LIVE").unwrap_or_default() == "YES";
+    let requesting_live = live_ok_env && live_env && !cfg.bot.dry_run;
+    
+    // Perform account reality checks for LIVE mode
+    let account_check: Option<AccountRealityCheck> = if requesting_live {
+        match validate_live_mode_requirements(&cfg).await {
+            Ok(check) => {
+                info!("LIVE mode validation PASSED - account ready for trading");
+                Some(check)
+            }
+            Err(e) => {
+                eprintln!();
+                eprintln!("╔══════════════════════════════════════════════════════════════════╗");
+                eprintln!("║  LIVE MODE VALIDATION FAILED                                     ║");
+                eprintln!("╠══════════════════════════════════════════════════════════════════╣");
+                eprintln!("║  {}  ", e);
+                eprintln!("╚══════════════════════════════════════════════════════════════════╝");
+                eprintln!();
+                panic!("LIVE_MODE_VALIDATION_FAILED: {}", e);
+            }
+        }
+    } else {
+        None
+    };
+    
+    // Print startup banner (always)
+    print_startup_banner(&cfg, account_check.as_ref());
+
     // Single-instance safety: pre-bind the HTTP port early and keep the listener for the whole process.
     // This avoids Windows exe-lock confusion and port conflicts, and it cannot get "stuck" like a lock file.
     let bind_addr = bind_addr(&cfg);
@@ -5434,6 +5480,380 @@ async fn try_trade(
     push_state(app, btx).await;
 
     Ok(())
+}
+
+// ============================================================================
+// LIVE ACCOUNT HARDENING - Testnet Protection & Reality Checks
+// ============================================================================
+
+/// Official Binance LIVE production endpoints (NEVER use testnet in LIVE mode)
+const BINANCE_LIVE_REST_BASE: &str = "https://api.binance.com";
+const BINANCE_LIVE_WS_MARKET: &str = "wss://stream.binance.com:9443";
+const BINANCE_LIVE_WS_API: &str = "wss://ws-api.binance.com:443/ws-api/v3";
+
+/// Forbidden testnet/sandbox URL patterns - PANIC if detected in LIVE mode
+const TESTNET_FORBIDDEN_PATTERNS: &[&str] = &[
+    "testnet",
+    "vision",
+    "sandbox",
+    "paper",
+    "demo",
+    "mock",
+];
+
+/// Check if a URL contains any forbidden testnet patterns
+fn is_testnet_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    TESTNET_FORBIDDEN_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// CRITICAL: Validate that LIVE mode is not using testnet endpoints.
+/// This function PANICS if testnet URLs are detected when LIVE gates are enabled.
+fn validate_live_endpoints(cfg: &crate::config::Config) -> Result<(), String> {
+    let live_ok = std::env::var("AURORA_LIVE_OK").unwrap_or_default() == "YES";
+    let live_env = std::env::var("AURORA_LIVE").unwrap_or_default() == "YES";
+    let dry_run = cfg.bot.dry_run;
+    
+    // Only enforce testnet check when LIVE gates are enabled
+    if live_ok && live_env && !dry_run {
+        // Check REST base URL
+        if is_testnet_url(&cfg.binance.rest_base) {
+            return Err(format!(
+                "TESTNET_FORBIDDEN_IN_LIVE: REST base URL '{}' contains testnet pattern. \
+                LIVE mode requires production endpoint: {}",
+                cfg.binance.rest_base, BINANCE_LIVE_REST_BASE
+            ));
+        }
+        
+        // Check WebSocket market URL
+        if is_testnet_url(&cfg.binance.market_ws_base) {
+            return Err(format!(
+                "TESTNET_FORBIDDEN_IN_LIVE: Market WS URL '{}' contains testnet pattern. \
+                LIVE mode requires production endpoint: {}",
+                cfg.binance.market_ws_base, BINANCE_LIVE_WS_MARKET
+            ));
+        }
+        
+        // Check WebSocket API URL
+        if is_testnet_url(&cfg.binance.ws_api_base) {
+            return Err(format!(
+                "TESTNET_FORBIDDEN_IN_LIVE: WS API URL '{}' contains testnet pattern. \
+                LIVE mode requires production endpoint: {}",
+                cfg.binance.ws_api_base, BINANCE_LIVE_WS_API
+            ));
+        }
+        
+        // Verify URLs match official production endpoints
+        if cfg.binance.rest_base != BINANCE_LIVE_REST_BASE {
+            warn!(
+                "LIVE mode: REST base URL '{}' differs from official '{}'. Proceeding with caution.",
+                cfg.binance.rest_base, BINANCE_LIVE_REST_BASE
+            );
+        }
+    }
+    
+    Ok(())
+}
+
+/// Account reality check result
+#[derive(Debug)]
+struct AccountRealityCheck {
+    pub ping_ok: bool,
+    pub time_ok: bool,
+    pub exchange_info_ok: bool,
+    pub account_ok: bool,
+    pub can_trade: bool,
+    pub account_type: String,
+    pub usdt_balance: f64,
+    pub symbols_tradeable: Vec<String>,
+    pub error_message: Option<String>,
+}
+
+impl Default for AccountRealityCheck {
+    fn default() -> Self {
+        Self {
+            ping_ok: false,
+            time_ok: false,
+            exchange_info_ok: false,
+            account_ok: false,
+            can_trade: false,
+            account_type: "UNKNOWN".to_string(),
+            usdt_balance: 0.0,
+            symbols_tradeable: Vec::new(),
+            error_message: None,
+        }
+    }
+}
+
+/// Perform comprehensive account reality checks before LIVE arming.
+/// Returns detailed check results - caller decides whether to proceed.
+async fn perform_account_reality_checks(
+    rest_base: &str,
+    api_key: &str,
+    api_secret: &str,
+    recv_window_ms: u64,
+    symbols: &[String],
+) -> AccountRealityCheck {
+    let mut result = AccountRealityCheck::default();
+    
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            result.error_message = Some(format!("Failed to create HTTP client: {}", e));
+            return result;
+        }
+    };
+    
+    // Check 1: Ping endpoint
+    let ping_url = format!("{}/api/v3/ping", rest_base);
+    match client.get(&ping_url).send().await {
+        Ok(resp) => {
+            if resp.status().as_u16() == 451 {
+                result.error_message = Some("BINANCE_BLOCKED: HTTP 451 - Region/IP restricted".to_string());
+                return result;
+            }
+            result.ping_ok = resp.status().is_success();
+        }
+        Err(e) => {
+            result.error_message = Some(format!("Ping failed: {}", e));
+            return result;
+        }
+    }
+    
+    // Check 2: Server time
+    let time_url = format!("{}/api/v3/time", rest_base);
+    match client.get(&time_url).send().await {
+        Ok(resp) => {
+            result.time_ok = resp.status().is_success();
+        }
+        Err(e) => {
+            result.error_message = Some(format!("Time check failed: {}", e));
+            return result;
+        }
+    }
+    
+    // Check 3: Exchange info for symbols
+    let symbols_json = serde_json::to_string(symbols).unwrap_or_default();
+    let exchange_url = format!(
+        "{}/api/v3/exchangeInfo?symbols={}",
+        rest_base,
+        urlencoding::encode(&symbols_json)
+    );
+    match client.get(&exchange_url).send().await {
+        Ok(resp) => {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(syms) = json.get("symbols").and_then(|v| v.as_array()) {
+                        for sym in syms {
+                            let symbol = sym.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+                            let status = sym.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                            if status == "TRADING" {
+                                result.symbols_tradeable.push(symbol.to_string());
+                            }
+                        }
+                        result.exchange_info_ok = true;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            result.error_message = Some(format!("Exchange info failed: {}", e));
+            return result;
+        }
+    }
+    
+    // Check 4: Account info (authenticated)
+    let rest = BinanceRest::new(
+        rest_base.to_string(),
+        api_key.to_string(),
+        api_secret.to_string(),
+        recv_window_ms,
+    );
+    
+    match rest.get_account().await {
+        Ok(account) => {
+            result.account_ok = true;
+            
+            // Extract canTrade
+            result.can_trade = account.get("canTrade").and_then(|v| v.as_bool()).unwrap_or(false);
+            
+            // Extract accountType
+            result.account_type = account.get("accountType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UNKNOWN")
+                .to_string();
+            
+            // Extract USDT balance
+            if let Some(balances) = account.get("balances").and_then(|v| v.as_array()) {
+                for b in balances {
+                    let asset = b.get("asset").and_then(|v| v.as_str()).unwrap_or("");
+                    if asset == "USDT" {
+                        result.usdt_balance = b.get("free")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0.0);
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            let err_str = format!("{}", e);
+            if err_str.contains("451") {
+                result.error_message = Some("BINANCE_BLOCKED: HTTP 451 - Region/IP restricted".to_string());
+            } else if err_str.contains("-2015") {
+                result.error_message = Some("INVALID_API_KEY: API key is invalid or revoked".to_string());
+            } else if err_str.contains("-1022") {
+                result.error_message = Some("INVALID_SIGNATURE: API secret may be incorrect".to_string());
+            } else {
+                result.error_message = Some(format!("Account check failed: {}", e));
+            }
+        }
+    }
+    
+    result
+}
+
+/// Print startup banner showing MODE, ENV, BASE_URL, ACCOUNT TYPE
+fn print_startup_banner(cfg: &crate::config::Config, account_check: Option<&AccountRealityCheck>) {
+    let live_ok = std::env::var("AURORA_LIVE_OK").unwrap_or_default() == "YES";
+    let live_env = std::env::var("AURORA_LIVE").unwrap_or_default() == "YES";
+    let dry_run = cfg.bot.dry_run;
+    let sim_mode = std::env::var("AURORA_SIM_MODE").unwrap_or_default() == "YES";
+    
+    let mode = if dry_run {
+        if sim_mode { "DRY_RUN (SIM)" } else { "DRY_RUN" }
+    } else if live_ok && live_env {
+        "LIVE"
+    } else {
+        "DRY_RUN (gates not set)"
+    };
+    
+    let env_type = if dry_run || !live_ok || !live_env {
+        "SIMULATION"
+    } else {
+        "LIVE_SPOT"
+    };
+    
+    println!();
+    println!("╔══════════════════════════════════════════════════════════════════╗");
+    println!("║           AURORA SPOT NEXUS - STARTUP CONFIGURATION              ║");
+    println!("╠══════════════════════════════════════════════════════════════════╣");
+    println!("║  MODE:      {:54}║", mode);
+    println!("║  ENV:       {:54}║", env_type);
+    println!("║  BASE_URL:  {:54}║", cfg.binance.rest_base);
+    
+    if let Some(check) = account_check {
+        println!("║  ACCOUNT:   {:54}║", check.account_type);
+        println!("║  CAN_TRADE: {:54}║", if check.can_trade { "YES" } else { "NO" });
+        println!("║  USDT_BAL:  {:54}║", format!("{:.2}", check.usdt_balance));
+    } else {
+        println!("║  ACCOUNT:   {:54}║", "NOT CHECKED (DRY_RUN)");
+    }
+    
+    println!("╠══════════════════════════════════════════════════════════════════╣");
+    
+    // Safety gates status
+    println!("║  GATES:                                                          ║");
+    println!("║    - AURORA_LIVE_OK:  {:44}║", if live_ok { "YES" } else { "NO" });
+    println!("║    - AURORA_LIVE:     {:44}║", if live_env { "YES" } else { "NO" });
+    println!("║    - DRY_RUN:         {:44}║", if dry_run { "true (SAFE)" } else { "false (LIVE ORDERS)" });
+    println!("║    - SIM_MODE:        {:44}║", if sim_mode { "YES" } else { "NO" });
+    
+    println!("╠══════════════════════════════════════════════════════════════════╣");
+    println!("║  SYMBOLS:   {:54}║", cfg.bot.symbols.join(", "));
+    println!("║  MAX_TRADES/DAY: {:49}║", cfg.bot.max_trades_per_day);
+    println!("║  MAX_NOTIONAL:   {:49}║", format!("{:.2} USDT", cfg.bot.max_notional_per_trade));
+    println!("╚══════════════════════════════════════════════════════════════════╝");
+    
+    // Big warning for LIVE mode
+    if !dry_run && live_ok && live_env {
+        println!();
+        println!("╔══════════════════════════════════════════════════════════════════╗");
+        println!("║  ⚠️  WARNING: LIVE TRADING MODE ACTIVE - REAL ORDERS WILL BE SENT ║");
+        println!("╚══════════════════════════════════════════════════════════════════╝");
+        println!();
+    }
+}
+
+/// Validate all LIVE mode requirements before allowing trading.
+/// Returns Ok(()) if all checks pass, Err with detailed message otherwise.
+async fn validate_live_mode_requirements(
+    cfg: &crate::config::Config,
+) -> Result<AccountRealityCheck, String> {
+    // 1. Check environment gates
+    let live_ok = std::env::var("AURORA_LIVE_OK").unwrap_or_default();
+    let live_env = std::env::var("AURORA_LIVE").unwrap_or_default();
+    
+    if live_ok != "YES" {
+        return Err("LIVE_GATE_MISSING: AURORA_LIVE_OK must be set to YES".to_string());
+    }
+    if live_env != "YES" {
+        return Err("LIVE_GATE_MISSING: AURORA_LIVE must be set to YES".to_string());
+    }
+    if cfg.bot.dry_run {
+        return Err("DRY_RUN_CONFLICT: dry_run=true in config.toml conflicts with LIVE mode".to_string());
+    }
+    
+    // 2. Check API keys
+    let api_key = std::env::var("BINANCE_API_KEY")
+        .map_err(|_| "API_KEY_MISSING: BINANCE_API_KEY environment variable not set".to_string())?;
+    let api_secret = std::env::var("BINANCE_API_SECRET")
+        .map_err(|_| "API_SECRET_MISSING: BINANCE_API_SECRET environment variable not set".to_string())?;
+    
+    if api_key.is_empty() {
+        return Err("API_KEY_EMPTY: BINANCE_API_KEY is empty".to_string());
+    }
+    if api_secret.is_empty() {
+        return Err("API_SECRET_EMPTY: BINANCE_API_SECRET is empty".to_string());
+    }
+    
+    // 3. Validate endpoints (no testnet)
+    validate_live_endpoints(cfg)?;
+    
+    // 4. Perform account reality checks
+    let check = perform_account_reality_checks(
+        &cfg.binance.rest_base,
+        &api_key,
+        &api_secret,
+        cfg.bot.recv_window_ms,
+        &cfg.bot.symbols,
+    ).await;
+    
+    // 5. Validate check results
+    if let Some(err) = &check.error_message {
+        return Err(format!("ACCOUNT_CHECK_FAILED: {}", err));
+    }
+    
+    if !check.ping_ok {
+        return Err("CONNECTIVITY_FAILED: Cannot reach Binance API".to_string());
+    }
+    
+    if !check.account_ok {
+        return Err("ACCOUNT_ACCESS_FAILED: Cannot access account info".to_string());
+    }
+    
+    if !check.can_trade {
+        return Err("TRADING_DISABLED: Account does not have trading permission".to_string());
+    }
+    
+    // 6. Verify it's a SPOT account (not futures)
+    if check.account_type != "SPOT" && !check.account_type.is_empty() && check.account_type != "UNKNOWN" {
+        return Err(format!(
+            "WRONG_ACCOUNT_TYPE: Expected SPOT, got '{}'. AURORA only supports Spot trading.",
+            check.account_type
+        ));
+    }
+    
+    // 7. Verify symbols are tradeable
+    if check.symbols_tradeable.is_empty() {
+        return Err("NO_TRADEABLE_SYMBOLS: None of the configured symbols are tradeable".to_string());
+    }
+    
+    Ok(check)
 }
 
 /// Safe Binance connectivity check - calls public endpoints only, NEVER places orders.
