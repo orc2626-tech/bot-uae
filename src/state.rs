@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::sessions::SessionState;
+use crate::risk::RiskState;
+use crate::order_flow::OrderFlowState;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ManualHolding {
     pub symbol: String,
@@ -349,6 +353,18 @@ pub struct AppState {
     pub diagnostics: Diagnostics,
     #[serde(default)]
     pub exposure_summary: ExposureSummary,
+
+    /// Session-based trading state (Asia/London/NY UTC sessions).
+    #[serde(default)]
+    pub session: SessionState,
+
+    /// Risk management state (daily loss, cooldown, circuit breakers).
+    #[serde(default)]
+    pub risk: RiskState,
+
+    /// Order flow state per symbol (CVD/Delta rolling windows).
+    #[serde(default)]
+    pub order_flow: HashMap<String, OrderFlowState>,
 
     /// Control-plane queue for "Adopt & Manage" requests.
     /// Internal only: not exposed in /api/state.

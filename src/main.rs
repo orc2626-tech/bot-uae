@@ -8,6 +8,9 @@ mod strategy;
 mod web;
 mod events;
 mod ui;
+mod sessions;
+mod risk;
+mod order_flow;
 
 use crate::binance_rest::BinanceRest;
 use crate::binance_ws::WsEvent;
@@ -455,6 +458,7 @@ async fn main() -> anyhow::Result<()> {
         let btx = btx.clone();
         let live_lock_enabled = cfg.bot.live_enabled;
         let rest_for_hb = rest.clone();
+        let cfg_hb = cfg.clone();
         tokio::spawn(async move {
             let mut next_log = Utc::now().timestamp_millis();
             loop {
@@ -513,6 +517,19 @@ async fn main() -> anyhow::Result<()> {
                         s.diagnostics.rest_time_offset_ms = r.time_offset_ms();
                         s.diagnostics.rest_last_time_sync_ms = r.last_time_sync_ms();
                     }
+
+                    // Update session state (Asia/London/NY UTC gating).
+                    let session_cfg = crate::sessions::SessionConfig {
+                        asia_start_utc: cfg_hb.bot.session_asia_start_utc,
+                        asia_end_utc: cfg_hb.bot.session_asia_end_utc,
+                        london_start_utc: cfg_hb.bot.session_london_start_utc,
+                        london_end_utc: cfg_hb.bot.session_london_end_utc,
+                        ny_start_utc: cfg_hb.bot.session_ny_start_utc,
+                        ny_end_utc: cfg_hb.bot.session_ny_end_utc,
+                        enabled: cfg_hb.bot.session_filter_enabled,
+                        allow_weekend: cfg_hb.bot.session_allow_weekend,
+                    };
+                    s.session = crate::sessions::get_current_session(&session_cfg, now);
                 }
                 push_state(&app, &btx).await;
                 // Heartbeat log every 10s (so log files keep growing and show liveness).

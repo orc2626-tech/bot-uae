@@ -93,6 +93,36 @@ pub struct BotCfg {
     pub holding_min_usdt_value: f64,
     #[serde(default = "default_holding_block_mode")]
     pub holding_block_mode: HoldingBlockMode,
+
+    /// Session-based trading: UTC hours for each session.
+    #[serde(default = "default_session_asia_start")]
+    pub session_asia_start_utc: u32,
+    #[serde(default = "default_session_asia_end")]
+    pub session_asia_end_utc: u32,
+    #[serde(default = "default_session_london_start")]
+    pub session_london_start_utc: u32,
+    #[serde(default = "default_session_london_end")]
+    pub session_london_end_utc: u32,
+    #[serde(default = "default_session_ny_start")]
+    pub session_ny_start_utc: u32,
+    #[serde(default = "default_session_ny_end")]
+    pub session_ny_end_utc: u32,
+    #[serde(default)]
+    pub session_allow_weekend: bool,
+
+    /// Risk management: cooldown settings.
+    #[serde(default = "default_cooldown_after_loss_secs")]
+    pub cooldown_after_loss_secs: u64,
+    #[serde(default = "default_cooldown_after_win_secs")]
+    pub cooldown_after_win_secs: u64,
+    #[serde(default = "default_max_consecutive_losses")]
+    pub max_consecutive_losses: u32,
+    #[serde(default = "default_circuit_breaker_duration_mins")]
+    pub circuit_breaker_duration_mins: u64,
+    #[serde(default = "default_max_drawdown_pct")]
+    pub max_drawdown_pct: f64,
+    #[serde(default = "default_max_exposure_pct")]
+    pub max_exposure_pct: f64,
 }
 
 fn default_dry_run() -> bool {
@@ -453,6 +483,22 @@ fn default_vpin_flow_scale_usdt() -> f64 {
 fn default_min_taker_depth_multiplier() -> f64 {
     0.10
 }
+
+// Session defaults (UTC hours)
+fn default_session_asia_start() -> u32 { 0 }
+fn default_session_asia_end() -> u32 { 9 }
+fn default_session_london_start() -> u32 { 7 }
+fn default_session_london_end() -> u32 { 16 }
+fn default_session_ny_start() -> u32 { 13 }
+fn default_session_ny_end() -> u32 { 22 }
+
+// Risk management defaults
+fn default_cooldown_after_loss_secs() -> u64 { 300 }
+fn default_cooldown_after_win_secs() -> u64 { 60 }
+fn default_max_consecutive_losses() -> u32 { 3 }
+fn default_circuit_breaker_duration_mins() -> u64 { 60 }
+fn default_max_drawdown_pct() -> f64 { 5.0 }
+fn default_max_exposure_pct() -> f64 { 30.0 }
 
 pub fn load_config(path: &str) -> anyhow::Result<Config> {
     let raw = std::fs::read_to_string(path)?;
