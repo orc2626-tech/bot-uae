@@ -356,6 +356,10 @@ pub struct BotRuntime {
     #[serde(default)]
     pub max_hold_minutes: u32,
 
+    // Configured symbols (fixed basket for stability).
+    #[serde(default)]
+    pub configured_symbols: Vec<String>,
+
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

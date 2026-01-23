@@ -9,16 +9,23 @@ api_key_env = "BINANCE_API_KEY"
 api_secret_env = "BINANCE_API_SECRET"
 
 [bot]
-# Enable 2 symbols (Spot long-only). Note: with max_open_positions=1, bot will hold at most ONE exposure at a time.
-symbols = ["BTCUSDT", "ETHUSDT"]
+# Fixed basket of 5 symbols for stability (Spot long-only).
+# Note: with max_open_positions=1, bot will hold at most ONE exposure at a time.
+symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
 max_open_positions = 1
-max_trades_per_day = 15
-min_seconds_between_entries = 45
+# HARD CAP: Account-wide max trades per day
+max_trades_per_day = 20
+# Per-symbol cap (max 4 trades per symbol per day)
+max_trades_per_symbol = 4
+# Minimum 3 minutes between entries
+min_seconds_between_entries = 180
 entry_timeout_ms = 120000
 entry_fill_timeout_ms = 10000
 allow_taker_entry = true
 fallback_to_market = true
 max_slippage_bps = 25.0
+# Hold time rules: min 5m (unless SL), max 20m (time-stop exit)
+min_hold_minutes = 5
 max_hold_minutes = 20
 # Professional default: simulate first, then ARM explicitly from UI + env gates.
 dry_run = true
@@ -31,7 +38,7 @@ holding_min_usdt_value = 20.0
 # (also accepts legacy values: "BlockNewBuys" | "WarnOnly")
 holding_block_mode = "blockNewBuys"
 
-# حمايات قابلة للتعطيل
+# Micro sizing: 15-20 USDT per trade
 max_notional_per_trade = 18.0
 # 0 = تعطيل (حسب رغبتك)
 daily_loss_limit_pct = 0.0

@@ -72,6 +72,25 @@ pub fn check_order_flow_gate(of: &OrderFlowState, max_vpin: f64) -> Result<(), S
     Ok(())
 }
 
+/// Check spread gate. Returns Err with reason if spread is too wide.
+pub fn check_spread_gate(m: &MarketTop, max_spread_pct: f64) -> Result<(), String> {
+    if m.bid <= 0.0 || m.ask <= 0.0 {
+        return Err("SPREAD_BLOCKED no_quotes".to_string());
+    }
+    let mid = (m.bid + m.ask) * 0.5;
+    if mid <= 0.0 {
+        return Err("SPREAD_BLOCKED invalid_mid".to_string());
+    }
+    let spread_pct = (m.ask - m.bid) / mid;
+    if spread_pct > max_spread_pct {
+        return Err(format!(
+            "SPREAD_BLOCKED spread={:.4}% > max={:.4}%",
+            spread_pct * 100.0, max_spread_pct * 100.0
+        ));
+    }
+    Ok(())
+}
+
 /// Check per-symbol trade cap. Returns Err with reason if blocked.
 pub fn check_symbol_trade_cap(
     rt: &BotRuntime,
@@ -231,6 +250,12 @@ pub fn decide_with_gates(
         if let Err(reason) = check_order_flow_gate(of, max_vpin) {
             return Decision::NoTrade { reason };
         }
+    }
+    
+    // 8. Spread gate (block entries when spread is too wide)
+    let max_spread_pct = cfg.quality.max_spread_pct;
+    if let Err(reason) = check_spread_gate(m, max_spread_pct) {
+        return Decision::NoTrade { reason };
     }
     
     // === MARKET ANALYSIS GATES (original decide logic) ===

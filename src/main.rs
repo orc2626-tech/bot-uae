@@ -408,6 +408,7 @@ async fn main() -> anyhow::Result<()> {
     st.runtime.min_hold_minutes = cfg.bot.min_hold_minutes;
     st.runtime.max_hold_minutes = cfg.bot.max_hold_minutes;
     st.runtime.trades_remaining = cfg.bot.max_trades_per_day; // starts at max
+    st.runtime.configured_symbols = cfg.bot.symbols.clone();
 
     // Holding-awareness runtime settings (exposed & mutable via UI)
     st.runtime.holding_awareness_enabled = cfg.bot.holding_awareness_enabled;
