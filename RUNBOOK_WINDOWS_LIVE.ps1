@@ -3,17 +3,20 @@
     AURORA Spot Nexus - Windows LIVE Trading Setup & Launch
 .DESCRIPTION
     Enables LIVE trading ONLY when ALL required gates are explicitly set.
-    REQUIRES: AURORA_LIVE_OK=YES, AURORA_LIVE=YES, dry_run=false in config.toml
+    REQUIRES: AURORA_LIVE_OK=YES, AURORA_LIVE=YES, BINANCE_API_KEY, BINANCE_API_SECRET
     
     SAFETY FEATURES:
-    - Validates config.toml has dry_run=false (refuses if dry_run=true)
+    - Uses DRY_RUN=false env override (config.toml stays safe with dry_run=true)
     - Validates NO testnet URLs in config.toml
     - Runs --check-binance before starting
     - Requires explicit "CONFIRM LIVE" from user
     - Never prints API keys/secrets
+    
+    NOTE: config.toml keeps dry_run=true by default for safety.
+    This script sets DRY_RUN=false via environment variable to enable LIVE mode.
 .NOTES
     Author: AURORA Team
-    Version: 2.0.0
+    Version: 2.1.0
     WARNING: This script enables REAL trading with REAL money!
     
     LIVE ENDPOINTS (hardcoded - never testnet):
@@ -49,7 +52,7 @@ Write-Danger "WARNING: LIVE TRADING WITH REAL MONEY!"
 Write-Host ""
 
 # ============================================
-# STEP 1: Verify config.toml Settings
+# STEP 1: Verify config.toml Settings (Testnet Protection Only)
 # ============================================
 Write-Status "Validating config.toml for LIVE mode..."
 
@@ -61,28 +64,10 @@ if (-not (Test-Path $configPath)) {
 
 $configContent = Get-Content $configPath -Raw
 
-# Check dry_run setting - MUST be false for LIVE
-if ($configContent -match 'dry_run\s*=\s*true') {
-    Write-Host ""
-    Write-Danger "FATAL: config.toml has dry_run=true"
-    Write-Host ""
-    Write-Host "LIVE mode requires dry_run=false in config.toml" -ForegroundColor Red
-    Write-Host "Edit config.toml and set: dry_run = false" -ForegroundColor Yellow
-    Write-Host ""
-    Write-Warning "This is a safety feature to prevent accidental LIVE trading."
-    Write-Warning "You must explicitly set dry_run=false to enable LIVE mode."
-    Write-Host ""
-    exit 1
-}
-
-if ($configContent -match 'dry_run\s*=\s*false') {
-    Write-Success "CONFIG: dry_run=false (LIVE mode enabled in config)"
-} else {
-    Write-Warning "CONFIG: dry_run setting not found - defaulting to true (safe)"
-    Write-Host ""
-    Write-Danger "LIVE mode requires explicit dry_run=false in config.toml"
-    exit 1
-}
+# NOTE: We no longer require dry_run=false in config.toml.
+# The DRY_RUN=false env override is set by this script (Step 11).
+# This keeps config.toml safe with dry_run=true by default.
+Write-Success "CONFIG: Using DRY_RUN=false env override (config.toml stays safe)"
 
 # Check for testnet URLs - FORBIDDEN in LIVE mode
 $testnetPatterns = @("testnet", "vision", "sandbox", "paper", "demo", "mock")
