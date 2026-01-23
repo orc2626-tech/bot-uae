@@ -1,5 +1,8 @@
 use crate::config::Config;
 use crate::state::{BotRuntime, MarketTop};
+use crate::sessions::SessionState;
+use crate::risk::RiskState;
+use crate::order_flow::OrderFlowState;
 
 #[derive(Debug, Clone)]
 pub struct Signal {
@@ -14,6 +17,129 @@ pub struct Signal {
 pub enum Decision {
     NoTrade { reason: String },
     TryBuy(Signal),
+}
+
+/// Check session-based trading gate. Returns Err with reason if blocked.
+pub fn check_session_gate(session: &SessionState) -> Result<(), String> {
+    if !session.is_trading_allowed {
+        return Err(format!(
+            "SESSION_BLOCKED current={:?} weekend={}",
+            session.current_session, session.is_weekend
+        ));
+    }
+    Ok(())
+}
+
+/// Check risk management gates. Returns Err with reason if blocked.
+pub fn check_risk_gate(risk: &RiskState) -> Result<(), String> {
+    use crate::risk::CircuitBreakerStatus;
+    
+    if risk.circuit_breaker_status == CircuitBreakerStatus::Tripped {
+        return Err(format!(
+            "CIRCUIT_BREAKER_TRIPPED daily_pnl={:.2}% reason={}",
+            risk.daily_pnl_pct, risk.circuit_breaker_reason
+        ));
+    }
+    if risk.in_cooldown {
+        return Err(format!(
+            "COOLDOWN_ACTIVE until={} consecutive_losses={}",
+            risk.cooldown_until_ms, risk.consecutive_losses
+        ));
+    }
+    if risk.daily_loss_limit_hit {
+        return Err(format!(
+            "DAILY_LOSS_LIMIT daily_pnl={:.2}%",
+            risk.daily_pnl_pct
+        ));
+    }
+    if risk.exposure_limit_hit {
+        return Err(format!(
+            "EXPOSURE_LIMIT exposure={:.1}%",
+            risk.current_exposure_pct
+        ));
+    }
+    Ok(())
+}
+
+/// Check order flow gates. Returns Err with reason if blocked.
+pub fn check_order_flow_gate(of: &OrderFlowState, max_vpin: f64) -> Result<(), String> {
+    if of.vpin > max_vpin && of.flow_toxicity == "HIGH" {
+        return Err(format!(
+            "ORDER_FLOW_TOXIC vpin={:.3} > {:.3} toxicity={}",
+            of.vpin, max_vpin, of.flow_toxicity
+        ));
+    }
+    Ok(())
+}
+
+/// Check spread gate. Returns Err with reason if spread is too wide.
+pub fn check_spread_gate(m: &MarketTop, max_spread_pct: f64) -> Result<(), String> {
+    if m.bid <= 0.0 || m.ask <= 0.0 {
+        return Err("SPREAD_BLOCKED no_quotes".to_string());
+    }
+    let mid = (m.bid + m.ask) * 0.5;
+    if mid <= 0.0 {
+        return Err("SPREAD_BLOCKED invalid_mid".to_string());
+    }
+    let spread_pct = (m.ask - m.bid) / mid;
+    if spread_pct > max_spread_pct {
+        return Err(format!(
+            "SPREAD_BLOCKED spread={:.4}% > max={:.4}%",
+            spread_pct * 100.0, max_spread_pct * 100.0
+        ));
+    }
+    Ok(())
+}
+
+/// Check per-symbol trade cap. Returns Err with reason if blocked.
+pub fn check_symbol_trade_cap(
+    rt: &BotRuntime,
+    symbol: &str,
+) -> Result<(), String> {
+    let max_per_symbol = if rt.max_trades_per_symbol > 0 {
+        rt.max_trades_per_symbol
+    } else {
+        4 // default per-symbol cap
+    };
+    let symbol_trades = rt.trades_today_by_symbol.get(symbol).copied().unwrap_or(0);
+    if symbol_trades >= max_per_symbol {
+        return Err(format!(
+            "SYMBOL_CAP_REACHED {} trades={}/{} today",
+            symbol, symbol_trades, max_per_symbol
+        ));
+    }
+    Ok(())
+}
+
+/// Check account-wide daily trade cap. Returns Err with reason if blocked.
+pub fn check_daily_trade_cap(rt: &BotRuntime) -> Result<(), String> {
+    if rt.trades_today >= rt.max_trades_per_day {
+        return Err(format!(
+            "DAILY_CAP_REACHED trades={}/{} remaining=0",
+            rt.trades_today, rt.max_trades_per_day
+        ));
+    }
+    Ok(())
+}
+
+/// Check cooldown between entries. Returns Err with reason if blocked.
+pub fn check_entry_cooldown(rt: &BotRuntime, now_ms: i64) -> Result<(), String> {
+    if rt.cooldown_active && now_ms < rt.cooldown_until_ms {
+        let remaining_secs = (rt.cooldown_until_ms - now_ms) / 1000;
+        return Err(format!(
+            "ENTRY_COOLDOWN remaining={}s",
+            remaining_secs
+        ));
+    }
+    let min_gap_ms = (rt.min_seconds_between_entries * 1000) as i64;
+    if rt.last_entry_ms > 0 && now_ms - rt.last_entry_ms < min_gap_ms {
+        let remaining_secs = (min_gap_ms - (now_ms - rt.last_entry_ms)) / 1000;
+        return Err(format!(
+            "MIN_ENTRY_GAP remaining={}s min={}s",
+            remaining_secs, rt.min_seconds_between_entries
+        ));
+    }
+    Ok(())
 }
 
 fn min_depth(cfg: &Config, symbol: &str) -> f64 {
@@ -72,7 +198,78 @@ pub fn confirm_required(cfg: &Config, m: &MarketTop) -> u32 {
     }
 }
 
+/// Full decision function with session, risk, and order flow gates.
+/// This is the main entry point for strategy decisions with all gates enforced.
+pub fn decide_with_gates(
+    cfg: &Config,
+    rt: &BotRuntime,
+    m: &MarketTop,
+    session: &SessionState,
+    risk: &RiskState,
+    order_flow: Option<&OrderFlowState>,
+    now_ms: i64,
+) -> Decision {
+    // === PRIORITY GATES (checked first, before any market analysis) ===
+    
+    // 1. Kill switch / pause (highest priority)
+    if rt.kill_switch {
+        return Decision::NoTrade { reason: "KILL_SWITCH".into() };
+    }
+    if rt.paused {
+        return Decision::NoTrade { reason: "PAUSED".into() };
+    }
+    
+    // 2. Session-based trading gate (Asia/London/NY UTC)
+    if let Err(reason) = check_session_gate(session) {
+        return Decision::NoTrade { reason };
+    }
+    
+    // 3. Risk management gates (daily loss, cooldown, circuit breakers)
+    if let Err(reason) = check_risk_gate(risk) {
+        return Decision::NoTrade { reason };
+    }
+    
+    // 4. Daily trade cap (account-wide)
+    if let Err(reason) = check_daily_trade_cap(rt) {
+        return Decision::NoTrade { reason };
+    }
+    
+    // 5. Per-symbol trade cap
+    if let Err(reason) = check_symbol_trade_cap(rt, &m.symbol) {
+        return Decision::NoTrade { reason };
+    }
+    
+    // 6. Entry cooldown (min_seconds_between_entries)
+    if let Err(reason) = check_entry_cooldown(rt, now_ms) {
+        return Decision::NoTrade { reason };
+    }
+    
+    // 7. Order flow gate (if available)
+    if let Some(of) = order_flow {
+        let max_vpin = cfg.quality.max_vpin_for_entry;
+        if let Err(reason) = check_order_flow_gate(of, max_vpin) {
+            return Decision::NoTrade { reason };
+        }
+    }
+    
+    // 8. Spread gate (block entries when spread is too wide)
+    let max_spread_pct = cfg.quality.max_spread_pct;
+    if let Err(reason) = check_spread_gate(m, max_spread_pct) {
+        return Decision::NoTrade { reason };
+    }
+    
+    // === MARKET ANALYSIS GATES (original decide logic) ===
+    decide_market_analysis(cfg, rt, m)
+}
+
+/// Original decide function - kept for backward compatibility.
+/// Does NOT enforce session/risk/order_flow gates (use decide_with_gates for full gating).
 pub fn decide(cfg: &Config, rt: &BotRuntime, m: &MarketTop) -> Decision {
+    decide_market_analysis(cfg, rt, m)
+}
+
+/// Internal market analysis logic (separated from gate checks).
+fn decide_market_analysis(cfg: &Config, rt: &BotRuntime, m: &MarketTop) -> Decision {
     // Gate order (FIRST blocker)
     if rt.kill_switch {
         return Decision::NoTrade { reason: "KILL_SWITCH".into() };

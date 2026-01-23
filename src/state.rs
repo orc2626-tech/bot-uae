@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::sessions::SessionState;
+use crate::risk::RiskState;
+use crate::order_flow::OrderFlowState;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ManualHolding {
     pub symbol: String,
@@ -324,6 +328,38 @@ pub struct BotRuntime {
     #[serde(default)]
     pub last_reset_day_utc: String,
 
+    // Per-symbol trade counts today (for per-symbol cap enforcement).
+    #[serde(default)]
+    pub trades_today_by_symbol: HashMap<String, u32>,
+
+    // Trades remaining until daily cap (account-wide).
+    #[serde(default)]
+    pub trades_remaining: u32,
+
+    // Per-symbol cap (default 4).
+    #[serde(default)]
+    pub max_trades_per_symbol: u32,
+
+    // Cooldown state (exposed for UI).
+    #[serde(default)]
+    pub cooldown_active: bool,
+    #[serde(default)]
+    pub cooldown_until_ms: i64,
+
+    // Current blocked reason (why no trade right now).
+    #[serde(default)]
+    pub blocked_reason: String,
+
+    // Hold time constraints (minutes).
+    #[serde(default)]
+    pub min_hold_minutes: u32,
+    #[serde(default)]
+    pub max_hold_minutes: u32,
+
+    // Configured symbols (fixed basket for stability).
+    #[serde(default)]
+    pub configured_symbols: Vec<String>,
+
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -349,6 +385,18 @@ pub struct AppState {
     pub diagnostics: Diagnostics,
     #[serde(default)]
     pub exposure_summary: ExposureSummary,
+
+    /// Session-based trading state (Asia/London/NY UTC sessions).
+    #[serde(default)]
+    pub session: SessionState,
+
+    /// Risk management state (daily loss, cooldown, circuit breakers).
+    #[serde(default)]
+    pub risk: RiskState,
+
+    /// Order flow state per symbol (CVD/Delta rolling windows).
+    #[serde(default)]
+    pub order_flow: HashMap<String, OrderFlowState>,
 
     /// Control-plane queue for "Adopt & Manage" requests.
     /// Internal only: not exposed in /api/state.

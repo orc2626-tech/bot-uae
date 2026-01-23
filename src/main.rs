@@ -8,6 +8,9 @@ mod strategy;
 mod web;
 mod events;
 mod ui;
+mod sessions;
+mod risk;
+mod order_flow;
 
 use crate::binance_rest::BinanceRest;
 use crate::binance_ws::WsEvent;
@@ -399,6 +402,13 @@ async fn main() -> anyhow::Result<()> {
     st.runtime.max_trades_per_day = cfg.bot.max_trades_per_day;
     st.runtime.min_seconds_between_entries = cfg.bot.min_seconds_between_entries;
     st.runtime.max_open_positions = cfg.bot.max_open_positions;
+    
+    // Trade activity control: per-symbol cap and hold time constraints
+    st.runtime.max_trades_per_symbol = cfg.bot.max_trades_per_symbol;
+    st.runtime.min_hold_minutes = cfg.bot.min_hold_minutes;
+    st.runtime.max_hold_minutes = cfg.bot.max_hold_minutes;
+    st.runtime.trades_remaining = cfg.bot.max_trades_per_day; // starts at max
+    st.runtime.configured_symbols = cfg.bot.symbols.clone();
 
     // Holding-awareness runtime settings (exposed & mutable via UI)
     st.runtime.holding_awareness_enabled = cfg.bot.holding_awareness_enabled;
@@ -455,6 +465,7 @@ async fn main() -> anyhow::Result<()> {
         let btx = btx.clone();
         let live_lock_enabled = cfg.bot.live_enabled;
         let rest_for_hb = rest.clone();
+        let cfg_hb = cfg.clone();
         tokio::spawn(async move {
             let mut next_log = Utc::now().timestamp_millis();
             loop {
@@ -513,6 +524,19 @@ async fn main() -> anyhow::Result<()> {
                         s.diagnostics.rest_time_offset_ms = r.time_offset_ms();
                         s.diagnostics.rest_last_time_sync_ms = r.last_time_sync_ms();
                     }
+
+                    // Update session state (Asia/London/NY UTC gating).
+                    let session_cfg = crate::sessions::SessionConfig {
+                        asia_start_utc: cfg_hb.bot.session_asia_start_utc,
+                        asia_end_utc: cfg_hb.bot.session_asia_end_utc,
+                        london_start_utc: cfg_hb.bot.session_london_start_utc,
+                        london_end_utc: cfg_hb.bot.session_london_end_utc,
+                        ny_start_utc: cfg_hb.bot.session_ny_start_utc,
+                        ny_end_utc: cfg_hb.bot.session_ny_end_utc,
+                        enabled: cfg_hb.bot.session_filter_enabled,
+                        allow_weekend: cfg_hb.bot.session_allow_weekend,
+                    };
+                    s.session = crate::sessions::get_current_session(&session_cfg, now);
                 }
                 push_state(&app, &btx).await;
                 // Heartbeat log every 10s (so log files keep growing and show liveness).
@@ -540,6 +564,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Blocker statistics task (1 Hz): record FIRST blocker per symbol once per second.
+    // Now uses decide_with_gates for full session/risk/order_flow gating.
     {
         let cfg2 = cfg.clone();
         let app2 = app.clone();
@@ -547,24 +572,36 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 let now_ms = Utc::now().timestamp_millis();
                 // clone a minimal snapshot
-                let (rt, markets) = {
+                let (rt, markets, session, risk, order_flow) = {
                     let s = app2.read().await;
-                    (s.runtime.clone(), s.markets.clone())
+                    (s.runtime.clone(), s.markets.clone(), s.session.clone(), s.risk.clone(), s.order_flow.clone())
                 };
 
                 let mut blockers: HashMap<String, String> = HashMap::new();
+                let mut first_blocker: Option<String> = None;
                 for sym in &cfg2.bot.symbols {
                     let Some(m) = markets.get(sym) else { continue; };
-                    let blocker = match crate::strategy::decide(&cfg2, &rt, m) {
+                    let of = order_flow.get(sym);
+                    let blocker = match crate::strategy::decide_with_gates(&cfg2, &rt, m, &session, &risk, of, now_ms) {
                         crate::strategy::Decision::TryBuy(_sig) => "PASS".to_string(),
                         crate::strategy::Decision::NoTrade { reason } => blocker_key_from_reason(&reason),
                     };
+                    if first_blocker.is_none() && blocker != "PASS" {
+                        first_blocker = Some(blocker.clone());
+                    }
                     blockers.insert(sym.clone(), blocker);
                 }
 
                 // single write section: update markets.primary_blocker + per_symbol_debug + rolling counts
                 {
                     let mut s = app2.write().await;
+                    
+                    // Update runtime blocked_reason with first blocker found
+                    s.runtime.blocked_reason = first_blocker.unwrap_or_default();
+                    
+                    // Update trades_remaining
+                    s.runtime.trades_remaining = s.runtime.max_trades_per_day.saturating_sub(s.runtime.trades_today);
+                    
                     for (sym, blocker) in blockers.iter() {
                         if let Some(mm) = s.markets.get_mut(sym) {
                             mm.primary_blocker = blocker.clone();
@@ -4683,9 +4720,12 @@ async fn try_trade(
     }
 
     // find first candidate that passes gates (with confirmation)
+    // Uses decide_with_gates() for FULL session/risk/order_flow gating on execution path.
     let mut best: Option<crate::strategy::Signal> = None;
     let mut fails: Vec<String> = Vec::new();
     let rt = snap.runtime.clone();
+    let session = snap.session.clone();
+    let risk = snap.risk.clone();
     for sym in &cfg.bot.symbols {
         let Some(m) = snap.markets.get(sym) else { continue; };
         // do not open multiple positions on the same symbol
@@ -4699,7 +4739,9 @@ async fn try_trade(
         {
             continue;
         }
-        match crate::strategy::decide(cfg, &rt, m) {
+        // Use decide_with_gates() for full gating (session/risk/order_flow/trade caps)
+        let order_flow = snap.order_flow.get(sym);
+        match crate::strategy::decide_with_gates(cfg, &rt, m, &session, &risk, order_flow, now) {
             crate::strategy::Decision::TryBuy(sig) => {
                 let confirm_req = crate::strategy::confirm_required(cfg, m).max(1);
                 // confirmation counter update
