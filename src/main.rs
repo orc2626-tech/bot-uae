@@ -4719,9 +4719,12 @@ async fn try_trade(
     }
 
     // find first candidate that passes gates (with confirmation)
+    // Uses decide_with_gates() for FULL session/risk/order_flow gating on execution path.
     let mut best: Option<crate::strategy::Signal> = None;
     let mut fails: Vec<String> = Vec::new();
     let rt = snap.runtime.clone();
+    let session = snap.session.clone();
+    let risk = snap.risk.clone();
     for sym in &cfg.bot.symbols {
         let Some(m) = snap.markets.get(sym) else { continue; };
         // do not open multiple positions on the same symbol
@@ -4735,7 +4738,9 @@ async fn try_trade(
         {
             continue;
         }
-        match crate::strategy::decide(cfg, &rt, m) {
+        // Use decide_with_gates() for full gating (session/risk/order_flow/trade caps)
+        let order_flow = snap.order_flow.get(sym);
+        match crate::strategy::decide_with_gates(cfg, &rt, m, &session, &risk, order_flow, now) {
             crate::strategy::Decision::TryBuy(sig) => {
                 let confirm_req = crate::strategy::confirm_required(cfg, m).max(1);
                 // confirmation counter update
