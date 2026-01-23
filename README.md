@@ -170,7 +170,7 @@ cargo build --release
 ### 5. Run Dashboard (Optional)
 
 ```bash
-cd dashboard
+cd dashboard_v2
 npm install
 npm run dev
 ```
@@ -305,6 +305,24 @@ max_vpin = 0.65
 - **Kill Switch:** Emergency stop via API/UI
 - **Slippage Guard:** Blocks bad market entries
 
+### LIVE Trading Checklist (5 Steps)
+
+Before enabling LIVE trading, complete this checklist:
+
+1. **Set `dry_run = false`** in `config.toml`
+2. **Set environment variables:**
+   ```powershell
+   $env:BINANCE_API_KEY = "your_key"
+   $env:BINANCE_API_SECRET = "your_secret"
+   $env:AURORA_LIVE_OK = "YES"
+   $env:AURORA_LIVE = "YES"
+   ```
+3. **Run connectivity check:** `cargo run -- --check-binance`
+4. **Run LIVE runbook:** `.\RUNBOOK_WINDOWS_LIVE.ps1`
+5. **Type `CONFIRM LIVE`** when prompted
+
+The system will validate: no testnet URLs, API keys valid, account has trading permission, SPOT account type, and symbols are tradeable.
+
 ---
 
 ## 📡 API Reference
@@ -378,11 +396,11 @@ cargo fmt
 ### Dashboard Development
 
 ```bash
-cd dashboard
+cd dashboard_v2
 npm install
 npm run dev          # Development server
 npm run build        # Production build
-npm run type-check   # TypeScript check
+npm run lint         # ESLint check
 ```
 
 ### Project Structure
@@ -400,10 +418,16 @@ aurora-spot-nexus/
 │   ├── exchange_rules.rs # Binance rules
 │   ├── events.rs         # Event buffer
 │   ├── web.rs            # HTTP routes
-│   └── ui.rs             # Simple UI
-├── dashboard/            # React frontend
+│   ├── sessions.rs       # Session-based trading
+│   ├── risk.rs           # Risk management
+│   ├── order_flow.rs     # Order flow analysis
+│   └── sim_feed.rs       # Simulation market feed
+├── dashboard_v2/         # React TypeScript frontend
 ├── config.toml           # Configuration
 ├── Cargo.toml            # Rust dependencies
+├── RUNBOOK_WINDOWS_DRYRUN.ps1  # Windows DRY_RUN setup
+├── RUNBOOK_WINDOWS_LIVE.ps1    # Windows LIVE setup
+├── SECURITY.md           # Security guidelines
 ├── AGENTS.md             # AI agent instructions
 ├── PRD.md                # Requirements document
 ├── TASKS.md              # Development tasks
