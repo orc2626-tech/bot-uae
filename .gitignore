@@ -13,3 +13,5 @@ replay/recordings/
 *.log
 .DS_Store
 Thumbs.db
+node_modules/
+dashboard_v2/node_modules/
