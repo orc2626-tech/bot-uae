@@ -1,8 +1,8 @@
 import { useAppState } from '../hooks/useAppState';
-import { StatCard } from '../components/common/Card';
+import { StatCard, Card } from '../components/common/Card';
 import { LoadingPage } from '../components/common/Loading';
 import { SessionIndicator, RiskMeter, OpenPositionsTable, RecentSignals, BlockerStats } from '../components/dashboard';
-import { Activity, TrendingUp, Zap, DollarSign } from 'lucide-react';
+import { Activity, TrendingUp, Zap, DollarSign, AlertTriangle, Clock, Target } from 'lucide-react';
 import { formatUSD } from '../utils/formatters';
 
 export function Dashboard() {
@@ -57,7 +57,7 @@ export function Dashboard() {
         <StatCard
           title="Trades Today"
           value={`${runtime.trades_today}/${runtime.max_trades_per_day}`}
-          subtitle={`${runtime.signals_today} signals`}
+          subtitle={`${runtime.trades_remaining ?? (runtime.max_trades_per_day - runtime.trades_today)} remaining`}
           icon={<Zap className="w-5 h-5" />}
         />
         <StatCard
@@ -88,6 +88,73 @@ export function Dashboard() {
           <BlockerStats />
         </div>
       </div>
+
+      {/* Trade Activity & Symbols Section */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Configured Symbols */}
+        <Card title="Configured Symbols" icon={<Target className="w-5 h-5" />}>
+          <div className="space-y-3">
+            <div className="flex flex-wrap gap-2">
+              {(runtime.configured_symbols ?? []).map((symbol) => (
+                <span
+                  key={symbol}
+                  className="px-3 py-1 bg-primary/20 text-primary rounded-full text-sm font-medium"
+                >
+                  {symbol}
+                </span>
+              ))}
+              {(!runtime.configured_symbols || runtime.configured_symbols.length === 0) && (
+                <span className="text-gray-500 text-sm">No symbols configured</span>
+              )}
+            </div>
+            <div className="text-xs text-gray-500">
+              Max {runtime.max_trades_per_symbol ?? 4} trades per symbol per day
+            </div>
+          </div>
+        </Card>
+
+        {/* Trades by Symbol */}
+        <Card title="Trades by Symbol" icon={<Activity className="w-5 h-5" />}>
+          <div className="space-y-2">
+            {Object.entries(runtime.trades_today_by_symbol ?? {}).length > 0 ? (
+              Object.entries(runtime.trades_today_by_symbol).map(([symbol, count]) => (
+                <div key={symbol} className="flex justify-between items-center">
+                  <span className="text-gray-300">{symbol}</span>
+                  <span className={`font-mono ${count >= (runtime.max_trades_per_symbol ?? 4) ? 'text-loss' : 'text-gray-400'}`}>
+                    {count}/{runtime.max_trades_per_symbol ?? 4}
+                  </span>
+                </div>
+              ))
+            ) : (
+              <div className="text-gray-500 text-sm">No trades recorded today</div>
+            )}
+          </div>
+        </Card>
+      </div>
+
+      {/* Blocked Reason & Cooldown */}
+      {(runtime.blocked_reason || runtime.cooldown_active) && (
+        <Card title="Current Status" icon={<AlertTriangle className="w-5 h-5 text-warning" />}>
+          <div className="space-y-3">
+            {runtime.blocked_reason && (
+              <div className="flex items-center gap-3">
+                <span className="text-gray-400">Blocked:</span>
+                <span className="px-2 py-1 bg-loss/20 text-loss rounded text-sm font-mono">
+                  {runtime.blocked_reason}
+                </span>
+              </div>
+            )}
+            {runtime.cooldown_active && (
+              <div className="flex items-center gap-3">
+                <Clock className="w-4 h-4 text-warning" />
+                <span className="text-warning">
+                  Cooldown active until {new Date(runtime.cooldown_until_ms).toLocaleTimeString()}
+                </span>
+              </div>
+            )}
+          </div>
+        </Card>
+      )}
     </div>
   );
 }

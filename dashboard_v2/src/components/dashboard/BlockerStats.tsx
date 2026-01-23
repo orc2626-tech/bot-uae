@@ -72,12 +72,21 @@ function formatBlockerName(name: string): string {
     'RSI': 'RSI',
     'VPIN': 'VPIN',
     'SPREAD': 'Spread',
+    'SPREAD_BLOCKED': 'Spread',
     'DEPTH': 'Depth',
     'FLOW': 'Flow',
     'WARMUP': 'Warmup',
     'PAUSED': 'Paused',
+    'KILL_SWITCH': 'Kill Switch',
+    'SESSION_BLOCKED': 'Session',
+    'RISK_BLOCKED': 'Risk',
+    'DAILY_CAP_REACHED': 'Daily Cap',
+    'SYMBOL_CAP_REACHED': 'Symbol Cap',
+    'ENTRY_COOLDOWN': 'Cooldown',
+    'MIN_ENTRY_GAP': 'Entry Gap',
+    'ORDER_FLOW_TOXIC': 'Toxic Flow',
   };
-  return map[name] || name.slice(0, 10);
+  return map[name] || name.slice(0, 12);
 }
 
 function getBlockerColor(name: string): string {
@@ -88,10 +97,19 @@ function getBlockerColor(name: string): string {
     'RSI': '#10b981',
     'VPIN': '#ef4444',
     'SPREAD': '#f97316',
+    'SPREAD_BLOCKED': '#f97316',
     'DEPTH': '#06b6d4',
     'FLOW': '#ec4899',
     'WARMUP': '#6b7280',
     'PAUSED': '#374151',
+    'KILL_SWITCH': '#dc2626',
+    'SESSION_BLOCKED': '#a855f7',
+    'RISK_BLOCKED': '#ef4444',
+    'DAILY_CAP_REACHED': '#f59e0b',
+    'SYMBOL_CAP_REACHED': '#eab308',
+    'ENTRY_COOLDOWN': '#06b6d4',
+    'MIN_ENTRY_GAP': '#14b8a6',
+    'ORDER_FLOW_TOXIC': '#f43f5e',
   };
   return colors[name] || '#6b7280';
 }

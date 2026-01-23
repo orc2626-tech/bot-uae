@@ -96,6 +96,16 @@ export interface BotRuntime {
   holding_min_usdt_value: number;
   holding_policy: string;
   last_reset_day_utc: string;
+  // New fields from PR2
+  trades_today_by_symbol: Record<string, number>;
+  trades_remaining: number;
+  max_trades_per_symbol: number;
+  cooldown_active: boolean;
+  cooldown_until_ms: number;
+  blocked_reason: string;
+  min_hold_minutes: number;
+  max_hold_minutes: number;
+  configured_symbols: string[];
 }
 
 export interface AccountSnap {
