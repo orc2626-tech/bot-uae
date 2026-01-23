@@ -302,6 +302,12 @@ async fn main() -> anyhow::Result<()> {
     // تحميل .env (إن وجد) قبل أي قراءة للـENV
     dotenvy::dotenv().ok();
 
+    // Check for --check-binance CLI flag
+    let args: Vec<String> = std::env::args().collect();
+    if args.contains(&"--check-binance".to_string()) {
+        return check_binance_connectivity().await;
+    }
+
     tracing_subscriber::fmt()
         // Production-grade logging:
         // - If stdout is NOT a terminal (e.g., piped to `Tee-Object` into a file),
@@ -5427,5 +5433,199 @@ async fn try_trade(
     }
     push_state(app, btx).await;
 
+    Ok(())
+}
+
+/// Safe Binance connectivity check - calls public endpoints only, NEVER places orders.
+/// Usage: cargo run -- --check-binance
+async fn check_binance_connectivity() -> anyhow::Result<()> {
+    println!();
+    println!("========================================");
+    println!("  AURORA Spot Nexus - Binance Check");
+    println!("========================================");
+    println!();
+    
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    
+    // Test 1: Ping endpoint (public, no auth)
+    print!("[*] Testing Binance API ping... ");
+    match client.get("https://api.binance.com/api/v3/ping").send().await {
+        Ok(resp) => {
+            if resp.status().as_u16() == 451 {
+                println!("BLOCKED (HTTP 451)");
+                println!();
+                println!("[-] ERROR: Binance is blocked from your region/IP");
+                println!("    Your location is restricted according to Binance Terms of Service.");
+                println!("    You may need a VPN or different network to access Binance.");
+                println!();
+                return Ok(());
+            } else if resp.status().is_success() {
+                println!("OK");
+            } else {
+                println!("FAILED (HTTP {})", resp.status());
+            }
+        }
+        Err(e) => {
+            println!("FAILED: {}", e);
+            println!();
+            println!("[-] ERROR: Cannot reach Binance API");
+            println!("    Check your internet connection.");
+            println!();
+            return Ok(());
+        }
+    }
+    
+    // Test 2: Server time (public, no auth)
+    print!("[*] Testing Binance server time... ");
+    match client.get("https://api.binance.com/api/v3/time").send().await {
+        Ok(resp) => {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(server_time) = json.get("serverTime").and_then(|v| v.as_i64()) {
+                        let dt = chrono::DateTime::from_timestamp_millis(server_time)
+                            .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        println!("OK ({})", dt);
+                    } else {
+                        println!("OK");
+                    }
+                } else {
+                    println!("OK");
+                }
+            } else {
+                println!("FAILED (HTTP {})", resp.status());
+            }
+        }
+        Err(e) => println!("FAILED: {}", e),
+    }
+    
+    // Test 3: Exchange info for configured symbols (public, no auth)
+    print!("[*] Testing exchange info... ");
+    let symbols = vec!["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"];
+    let symbols_param = serde_json::to_string(&symbols).unwrap_or_default();
+    let url = format!("https://api.binance.com/api/v3/exchangeInfo?symbols={}", 
+        urlencoding::encode(&symbols_param));
+    match client.get(&url).send().await {
+        Ok(resp) => {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(syms) = json.get("symbols").and_then(|v| v.as_array()) {
+                        println!("OK ({} symbols)", syms.len());
+                    } else {
+                        println!("OK");
+                    }
+                } else {
+                    println!("OK");
+                }
+            } else {
+                println!("FAILED (HTTP {})", resp.status());
+            }
+        }
+        Err(e) => println!("FAILED: {}", e),
+    }
+    
+    // Test 4: Check if API keys are configured (don't print them!)
+    println!();
+    print!("[*] Checking API key configuration... ");
+    let api_key = std::env::var("BINANCE_API_KEY").ok();
+    let api_secret = std::env::var("BINANCE_API_SECRET").ok();
+    
+    if api_key.is_some() && api_secret.is_some() {
+        println!("CONFIGURED (keys hidden)");
+        
+        // Test 5: Account info (requires auth, but read-only)
+        print!("[*] Testing authenticated account access... ");
+        
+        let cfg = match load_config("config.toml") {
+            Ok(c) => c,
+            Err(e) => {
+                println!("SKIPPED (config error: {})", e);
+                println!();
+                return Ok(());
+            }
+        };
+        
+        let rest = BinanceRest::new(
+            cfg.binance.rest_base.clone(),
+            api_key.unwrap(),
+            api_secret.unwrap(),
+            cfg.bot.recv_window_ms,
+        );
+        
+        match rest.get_account().await {
+            Ok(account) => {
+                println!("OK");
+                println!();
+                println!("[+] Account Summary:");
+                
+                // Extract canTrade and canWithdraw from JSON
+                let can_trade = account.get("canTrade").and_then(|v| v.as_bool()).unwrap_or(false);
+                let can_withdraw = account.get("canWithdraw").and_then(|v| v.as_bool()).unwrap_or(false);
+                println!("    - Can Trade: {}", can_trade);
+                println!("    - Can Withdraw: {}", can_withdraw);
+                
+                // Extract balances and find USDT + non-zero balances
+                if let Some(balances) = account.get("balances").and_then(|v| v.as_array()) {
+                    let mut usdt_free = 0.0;
+                    let mut non_zero: Vec<(String, f64)> = Vec::new();
+                    
+                    for b in balances {
+                        let asset = b.get("asset").and_then(|v| v.as_str()).unwrap_or("");
+                        let free: f64 = b.get("free").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                        
+                        if asset == "USDT" {
+                            usdt_free = free;
+                        }
+                        if free > 0.0001 {
+                            non_zero.push((asset.to_string(), free));
+                        }
+                    }
+                    
+                    println!("    - USDT Balance: {:.2}", usdt_free);
+                    
+                    if !non_zero.is_empty() {
+                        println!("    - Non-zero balances:");
+                        for (asset, balance) in non_zero {
+                            println!("      {} = {:.8}", asset, balance);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let err_str = format!("{}", e);
+                if err_str.contains("451") {
+                    println!("BLOCKED (HTTP 451)");
+                    println!();
+                    println!("[-] Binance API is blocked from your region/IP");
+                } else if err_str.contains("-2015") {
+                    println!("FAILED (Invalid API key)");
+                    println!();
+                    println!("[-] Your API key is invalid or has been revoked");
+                } else if err_str.contains("-1022") {
+                    println!("FAILED (Invalid signature)");
+                    println!();
+                    println!("[-] Your API secret may be incorrect");
+                } else {
+                    println!("FAILED: {}", e);
+                }
+            }
+        }
+    } else {
+        println!("NOT CONFIGURED");
+        println!();
+        println!("[!] To enable trading, set environment variables:");
+        println!("    BINANCE_API_KEY=your_key");
+        println!("    BINANCE_API_SECRET=your_secret");
+    }
+    
+    // Summary
+    println!();
+    println!("========================================");
+    println!("  Check Complete - NO orders placed");
+    println!("========================================");
+    println!();
+    
     Ok(())
 }
