@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ManualHolding {
@@ -51,7 +51,7 @@ pub struct Diagnostics {
     #[serde(default)]
     pub rest_last_time_sync_ms: i64,
     pub heartbeat_seq: u64,
-    pub decision_log: Vec<DecisionEntry>, // last N
+    pub decision_log: VecDeque<DecisionEntry>, // last N - VecDeque for O(1) pop_front
     /// Rolling blocker counts for the last ~60 minutes (aggregated across symbols).
     /// Keys are short reason categories like ABOVE_EMA / TREND15M_BLOCK / RSI / DEV_LT_THR.
     #[serde(default)]
@@ -68,8 +68,9 @@ pub struct Diagnostics {
 
     /// Internal rolling samples for 15m dislocation (dev below EMA15m, percent).
     /// Used for percentile gates (e.g. P85) to avoid "normal downtrend noise" entries.
+    /// VecDeque for O(1) pop_front when maintaining rolling window.
     #[serde(skip, default)]
-    pub _dev15m_samples: HashMap<String, Vec<f64>>,
+    pub _dev15m_samples: HashMap<String, VecDeque<f64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -323,7 +324,6 @@ pub struct BotRuntime {
     // 내부적으로 فقط: نستخدمه لإعادة تعيين trades_today يوميًا بدون العبث بـ last_decision
     #[serde(default)]
     pub last_reset_day_utc: String,
-
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -383,7 +383,7 @@ pub struct ForgetRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PanicRequest {
-    pub mode: String,           // "cancel" | "flatten"
-    pub include_manual: bool,   // if true, also sell manual holdings for tracked symbols
+    pub mode: String,         // "cancel" | "flatten"
+    pub include_manual: bool, // if true, also sell manual holdings for tracked symbols
     pub ts_ms: i64,
 }

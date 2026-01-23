@@ -1,24 +1,27 @@
 mod binance_rest;
 mod binance_ws;
 mod config;
-mod indicators;
+mod events;
 mod exchange_rules;
+mod indicators;
 mod state;
 mod strategy;
-mod web;
-mod events;
 mod ui;
+mod web;
 
 use crate::binance_rest::BinanceRest;
 use crate::binance_ws::WsEvent;
 use crate::config::load_config;
-use crate::indicators::{Ema, Rsi, WilderAtr};
 use crate::exchange_rules::{parse_exchange_info, SymbolRules};
+use crate::indicators::{Ema, Rsi, WilderAtr};
 use crate::state::{AppState, DecisionEntry, ManualHolding, MarketTop};
 
 use chrono::Utc;
 use std::io::IsTerminal;
-use std::{collections::{HashMap, HashSet}, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tracing::{info, warn};
 
@@ -41,7 +44,7 @@ fn parse_f64_str(v: &serde_json::Value, key: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn percentile_from_samples(samples: &[f64], p: f64) -> f64 {
+fn percentile_from_samples(samples: &std::collections::VecDeque<f64>, p: f64) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
@@ -58,16 +61,16 @@ fn percentile_from_samples(samples: &[f64], p: f64) -> f64 {
 fn base_asset_from_symbol(symbol: &str) -> String {
     // For this MVP we only trade USDT-quoted symbols.
     // Example: BTCUSDT -> BTC
-    symbol
-        .strip_suffix("USDT")
-        .unwrap_or(symbol)
-        .to_string()
+    symbol.strip_suffix("USDT").unwrap_or(symbol).to_string()
 }
 
 fn push_decision_log(diag: &mut crate::state::Diagnostics, entry: DecisionEntry) {
     // keep last 20
-    if let Some(last) = diag.decision_log.last() {
-        if last.symbol == entry.symbol && last.decision == entry.decision && last.reason == entry.reason {
+    if let Some(last) = diag.decision_log.back() {
+        if last.symbol == entry.symbol
+            && last.decision == entry.decision
+            && last.reason == entry.reason
+        {
             return; // don't spam duplicates
         }
     }
@@ -80,16 +83,22 @@ fn push_decision_log(diag: &mut crate::state::Diagnostics, entry: DecisionEntry)
         decision = %entry.decision,
         reason = %entry.reason
     );
-    diag.decision_log.push(entry);
+    diag.decision_log.push_back(entry);
     while diag.decision_log.len() > 20 {
-        diag.decision_log.remove(0);
+        diag.decision_log.pop_front();
     }
 }
 
 fn min_depth_for_symbol(cfg: &crate::config::Config, symbol: &str) -> f64 {
     match symbol {
-        "BTCUSDT" => cfg.quality.min_depth_usdt_btc.unwrap_or(cfg.quality.min_depth_usdt),
-        "ETHUSDT" => cfg.quality.min_depth_usdt_eth.unwrap_or(cfg.quality.min_depth_usdt),
+        "BTCUSDT" => cfg
+            .quality
+            .min_depth_usdt_btc
+            .unwrap_or(cfg.quality.min_depth_usdt),
+        "ETHUSDT" => cfg
+            .quality
+            .min_depth_usdt_eth
+            .unwrap_or(cfg.quality.min_depth_usdt),
         _ => cfg.quality.min_depth_usdt,
     }
 }
@@ -233,8 +242,8 @@ fn update_regime_fields(cfg: &crate::config::Config, m: &mut MarketTop) {
     // Regime ON:
     // dyn = atr_multiplier * atr_pct + spread_penalty_k * (spread_pct*100)
     // + depth_penalty_pct if depth below per-symbol minimum
-    let mut dyn_thr = cfg.strategy.atr_multiplier * atr_pct
-        + cfg.strategy.spread_penalty_k * spread_percent;
+    let mut dyn_thr =
+        cfg.strategy.atr_multiplier * atr_pct + cfg.strategy.spread_penalty_k * spread_percent;
     if !depth_ok {
         dyn_thr += cfg.strategy.depth_penalty_pct;
     }
@@ -314,13 +323,15 @@ async fn main() -> anyhow::Result<()> {
     // Single-instance safety: pre-bind the HTTP port early and keep the listener for the whole process.
     // This avoids Windows exe-lock confusion and port conflicts, and it cannot get "stuck" like a lock file.
     let bind_addr = bind_addr(&cfg);
-    let listener = tokio::net::TcpListener::bind(bind_addr.clone()).await.map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to bind {} (is another aurora_spot_nexus already running?): {}",
-            bind_addr,
-            e
-        )
-    })?;
+    let listener = tokio::net::TcpListener::bind(bind_addr.clone())
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to bind {} (is another aurora_spot_nexus already running?): {}",
+                bind_addr,
+                e
+            )
+        })?;
 
     // Load Binance exchange filters (tick size / step size / min notional).
     // This prevents "no trades" caused by silent PRICE_FILTER/LOT_SIZE rejects.
@@ -417,7 +428,8 @@ async fn main() -> anyhow::Result<()> {
     } else if !live_allowed {
         // Informational only; do not pause DRY_RUN.
         st.runtime.last_decision = "LIVE_BLOCKED".into();
-        st.runtime.last_reason = "Set ENV AURORA_LIVE_OK=YES to allow LIVE orders (DRY_RUN still works)".into();
+        st.runtime.last_reason =
+            "Set ENV AURORA_LIVE_OK=YES to allow LIVE orders (DRY_RUN still works)".into();
     }
 
     for sym in &cfg.bot.symbols {
@@ -463,7 +475,8 @@ async fn main() -> anyhow::Result<()> {
                 {
                     let mut s = app.write().await;
                     s.diagnostics.server_time_utc = now.to_rfc3339();
-                    s.diagnostics.last_market_tick_age_ms = if s.diagnostics.last_market_tick_ms > 0 {
+                    s.diagnostics.last_market_tick_age_ms = if s.diagnostics.last_market_tick_ms > 0
+                    {
                         now_ms - s.diagnostics.last_market_tick_ms
                     } else {
                         -1
@@ -477,7 +490,8 @@ async fn main() -> anyhow::Result<()> {
 
                     // Live status is derived each heartbeat to be explicit in UI/API.
                     // Note: env vars are read at runtime; users typically must restart process to change them.
-                    s.runtime.live_env_ok = std::env::var("AURORA_LIVE").unwrap_or_default() == "YES";
+                    s.runtime.live_env_ok =
+                        std::env::var("AURORA_LIVE").unwrap_or_default() == "YES";
                     let env_ok_lock = std::env::var("AURORA_LIVE_OK").unwrap_or_default() == "YES";
                     s.runtime.live_trading = if s.runtime.live_trading_enabled {
                         "ARMED".into()
@@ -554,10 +568,14 @@ async fn main() -> anyhow::Result<()> {
 
                 let mut blockers: HashMap<String, String> = HashMap::new();
                 for sym in &cfg2.bot.symbols {
-                    let Some(m) = markets.get(sym) else { continue; };
+                    let Some(m) = markets.get(sym) else {
+                        continue;
+                    };
                     let blocker = match crate::strategy::decide(&cfg2, &rt, m) {
                         crate::strategy::Decision::TryBuy(_sig) => "PASS".to_string(),
-                        crate::strategy::Decision::NoTrade { reason } => blocker_key_from_reason(&reason),
+                        crate::strategy::Decision::NoTrade { reason } => {
+                            blocker_key_from_reason(&reason)
+                        }
                     };
                     blockers.insert(sym.clone(), blocker);
                 }
@@ -574,7 +592,10 @@ async fn main() -> anyhow::Result<()> {
                             // Keep per_symbol_debug aligned with the same primary blocker.
                             let req = crate::strategy::confirm_required(&cfg2, mm).max(1);
                             let line = if req > 1 {
-                                format!("{} {} | confirm={}/{}", sym, blocker, mm.confirm_buy_ticks, req)
+                                format!(
+                                    "{} {} | confirm={}/{}",
+                                    sym, blocker, mm.confirm_buy_ticks, req
+                                )
                             } else {
                                 format!("{} {}", sym, blocker)
                             };
@@ -610,7 +631,8 @@ async fn main() -> anyhow::Result<()> {
             api_secret.clone().unwrap_or_default(),
             cfg.bot.recv_window_ms,
         );
-        let need = (cfg.strategy
+        let need = (cfg
+            .strategy
             .ema_period
             .max(cfg.strategy.rsi_period)
             .max(cfg.strategy.atr_period) as usize)
@@ -636,7 +658,11 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    let atr_pct = if last_close > 0.0 { (last_atr / last_close) * 100.0 } else { 0.0 };
+                    let atr_pct = if last_close > 0.0 {
+                        (last_atr / last_close) * 100.0
+                    } else {
+                        0.0
+                    };
                     {
                         let mut s = app.write().await;
                         if let Some(m) = s.markets.get_mut(sym) {
@@ -683,16 +709,17 @@ async fn main() -> anyhow::Result<()> {
                             0.0
                         };
                         // Seed dev15m and p85 so Lane B doesn't sit at dev15m=0.00% for up to 15 minutes after startup.
-                        let mut dev15m_samples: Vec<f64> = Vec::new();
+                        let mut dev15m_samples: std::collections::VecDeque<f64> =
+                            std::collections::VecDeque::new();
                         if ema15 > 0.0 {
                             for r in &rows {
                                 let d = ((ema15 - r.close) / ema15 * 100.0).max(0.0);
-                                dev15m_samples.push(d);
+                                dev15m_samples.push_back(d);
                             }
                         }
                         let win = cfg.strategy.lane_b_quantile_window_15m.max(8).min(200);
-                        if dev15m_samples.len() > win {
-                            dev15m_samples = dev15m_samples.split_off(dev15m_samples.len() - win);
+                        while dev15m_samples.len() > win {
+                            dev15m_samples.pop_front();
                         }
                         let p85 = if cfg.strategy.lane_b_quantile_enabled {
                             percentile_from_samples(&dev15m_samples, cfg.strategy.lane_b_quantile_p)
@@ -716,7 +743,9 @@ async fn main() -> anyhow::Result<()> {
                             m.dev_below_ema15m_pct = dev15m_last;
                             m.dev15m_p85 = p85;
                             // Persist samples so p85 continues to update smoothly.
-                            s.diagnostics._dev15m_samples.insert(sym.clone(), dev15m_samples);
+                            s.diagnostics
+                                ._dev15m_samples
+                                .insert(sym.clone(), dev15m_samples);
                         }
                     }
                     Ok(_rows) => {}
@@ -751,9 +780,16 @@ async fn main() -> anyhow::Result<()> {
                     first = false;
                 } else {
                     let mut s = app2.write().await;
-                    s.diagnostics.market_ws_reconnects = s.diagnostics.market_ws_reconnects.wrapping_add(1);
+                    s.diagnostics.market_ws_reconnects =
+                        s.diagnostics.market_ws_reconnects.wrapping_add(1);
                 }
-                match binance_ws::run_market_streams(cfg2.binance.market_ws_base.clone(), cfg2.bot.symbols.clone(), tx2.clone()).await {
+                match binance_ws::run_market_streams(
+                    cfg2.binance.market_ws_base.clone(),
+                    cfg2.bot.symbols.clone(),
+                    tx2.clone(),
+                )
+                .await
+                {
                     Ok(_) => {
                         let mut s = app2.write().await;
                         s.diagnostics.market_ws_connected = false;
@@ -782,19 +818,19 @@ async fn main() -> anyhow::Result<()> {
         let tx2 = tx.clone();
         tokio::spawn(async move {
             loop {
-            let ts = rest2.wsapi_timestamp();
-            let payload = format!("apiKey={}&timestamp={}", api_key2, ts);
-            let sig = rest2.wsapi_signature(&payload);
-            if let Err(e) = binance_ws::run_user_stream_wsapi(
+                let ts = rest2.wsapi_timestamp();
+                let payload = format!("apiKey={}&timestamp={}", api_key2, ts);
+                let sig = rest2.wsapi_signature(&payload);
+                if let Err(e) = binance_ws::run_user_stream_wsapi(
                     cfg2.binance.ws_api_base.clone(),
                     api_key2.clone(),
-                sig,
-                ts,
+                    sig,
+                    ts,
                     tx2.clone(),
-            )
-            .await
-            {
-                warn!("user wsapi ended: {e:?}");
+                )
+                .await
+                {
+                    warn!("user wsapi ended: {e:?}");
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
@@ -810,7 +846,11 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 match rest2.get_account().await {
                     Ok(v) => {
-                        let arr = v.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        let arr = v
+                            .get("balances")
+                            .and_then(|x| x.as_array())
+                            .cloned()
+                            .unwrap_or_default();
                         let mut usdt = 0.0;
                         let mut btc = 0.0;
                         let mut eth = 0.0;
@@ -1095,18 +1135,17 @@ async fn main() -> anyhow::Result<()> {
                         s.diagnostics.last_market_ws_error.clear();
                     }
                     WsEvent::Market(v) => {
-                        if let Err(e) =
-                            handle_market(
-                                &cfg,
-                                &app,
-                                &btx,
-                                &mut ema_map,
-                                &mut rsi_map,
-                                &mut atr_map,
-                                &mut ema_15m_map,
-                                v,
-                            )
-                            .await
+                        if let Err(e) = handle_market(
+                            &cfg,
+                            &app,
+                            &btx,
+                            &mut ema_map,
+                            &mut rsi_map,
+                            &mut atr_map,
+                            &mut ema_15m_map,
+                            v,
+                        )
+                        .await
                         {
                             let _ = crate::events::push_event(
                                 &events,
@@ -1208,11 +1247,19 @@ async fn reconcile_once(
 
     // 1) Fetch account once (free+locked)
     let acc = rest.get_account().await?;
-    let balances = acc.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let balances = acc
+        .get("balances")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
     let mut free_map: HashMap<String, f64> = HashMap::new();
     let mut locked_map: HashMap<String, f64> = HashMap::new();
     for b in balances {
-        let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let a = b
+            .get("asset")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
         if a.is_empty() {
             continue;
         }
@@ -1261,10 +1308,7 @@ async fn reconcile_once(
 
         // 3) If we have a bot position but Binance indicates it's effectively closed -> clear it.
         // Condition: base_total ~= 0 AND no open SELL orders.
-        let step = rules
-            .get(sym)
-            .map(|r| r.step_size)
-            .unwrap_or(1e-8);
+        let step = rules.get(sym).map(|r| r.step_size).unwrap_or(1e-8);
         if approx_zero_qty(base_total, step) && open_sell_orders_count == 0 {
             let mut s = app.write().await;
             let had_pos = s.positions.iter().any(|p| p.symbol == *sym);
@@ -1307,7 +1351,9 @@ async fn reconcile_once(
                         let mut s = app.write().await;
                         let mut counted = false;
                         for pp in s.positions.iter_mut() {
-                            if pp.list_client_order_id == p.list_client_order_id && !pp.entry_counted {
+                            if pp.list_client_order_id == p.list_client_order_id
+                                && !pp.entry_counted
+                            {
                                 pp.stage = "ENTRY_FILLED".into();
                                 pp.entry_counted = true;
                                 counted = true;
@@ -1317,7 +1363,10 @@ async fn reconcile_once(
                                         ts_ms: now,
                                         symbol: p.symbol.clone(),
                                         decision: "ENTRY_FILLED_REST".into(),
-                                        reason: format!("cid={} status=FILLED", p.working_client_order_id),
+                                        reason: format!(
+                                            "cid={} status=FILLED",
+                                            p.working_client_order_id
+                                        ),
                                     },
                                 );
                                 break;
@@ -1325,7 +1374,8 @@ async fn reconcile_once(
                         }
                         if counted {
                             s.runtime.trades_today = s.runtime.trades_today.saturating_add(1);
-                            s.runtime.entry_fills_today = s.runtime.entry_fills_today.saturating_add(1);
+                            s.runtime.entry_fills_today =
+                                s.runtime.entry_fills_today.saturating_add(1);
                         }
                     }
                 }
@@ -1335,10 +1385,15 @@ async fn reconcile_once(
                         let st = o.get("status").and_then(|x| x.as_str()).unwrap_or("");
                         if st == "FILLED" {
                             let mut s = app.write().await;
-                            let had = s.positions.iter().any(|pp| pp.list_client_order_id == p.list_client_order_id);
+                            let had = s
+                                .positions
+                                .iter()
+                                .any(|pp| pp.list_client_order_id == p.list_client_order_id);
                             if had {
-                                s.positions.retain(|pp| pp.list_client_order_id != p.list_client_order_id);
-                                s.runtime.exit_fills_today = s.runtime.exit_fills_today.saturating_add(1);
+                                s.positions
+                                    .retain(|pp| pp.list_client_order_id != p.list_client_order_id);
+                                s.runtime.exit_fills_today =
+                                    s.runtime.exit_fills_today.saturating_add(1);
                                 push_decision_log(
                                     &mut s.diagnostics,
                                     DecisionEntry {
@@ -1440,7 +1495,11 @@ async fn adopt_once(
         // REST truth: require free holdings, and avoid adopting while locked/open orders exist.
         let base = base_asset_from_symbol(&symbol);
         let acc = rest.get_account().await?;
-        let balances = acc.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        let balances = acc
+            .get("balances")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
         let mut free_qty = 0.0;
         let mut locked_qty = 0.0;
         for b in balances {
@@ -1530,7 +1589,8 @@ async fn adopt_once(
         let entry_price = mid;
         let tp_price = rules.quantize_price_up(entry_price * (1.0 + cfg.strategy.tp_pct));
         let sl_stop = rules.quantize_price_down(entry_price * (1.0 - cfg.strategy.sl_stop_pct));
-        let mut sl_limit = rules.quantize_price_down(sl_stop * (1.0 - cfg.strategy.sl_limit_extra_pct));
+        let mut sl_limit =
+            rules.quantize_price_down(sl_stop * (1.0 - cfg.strategy.sl_limit_extra_pct));
         if sl_limit >= sl_stop {
             sl_limit = rules.quantize_price_down((sl_stop - rules.tick_size).max(0.0));
         }
@@ -1571,7 +1631,9 @@ async fn adopt_once(
                     ts_ms: now,
                     symbol: symbol.clone(),
                     decision: "ADOPTED".into(),
-                    reason: format!("qty={qty:.8} value≈${value_usdt:.2} ref_price={entry_price:.2}"),
+                    reason: format!(
+                        "qty={qty:.8} value≈${value_usdt:.2} ref_price={entry_price:.2}"
+                    ),
                 },
             );
         }
@@ -1653,7 +1715,10 @@ async fn adopt_once(
                         symbol: symbol.clone(),
                         decision: "ADOPT_OCO_SKIPPED".into(),
                         reason: if !snap2.runtime.live_allowed {
-                            format!("live_allowed=false reason={}", snap2.runtime.live_allowed_reason)
+                            format!(
+                                "live_allowed=false reason={}",
+                                snap2.runtime.live_allowed_reason
+                            )
                         } else if snap2.runtime.dry_run {
                             "dry_run=true".into()
                         } else {
@@ -1705,7 +1770,9 @@ async fn close_once(
                     decision: "MANUAL_CLOSE_SKIPPED".into(),
                     reason: format!(
                         "live_allowed={} dry_run={} reason={}",
-                        snap.runtime.live_allowed, snap.runtime.dry_run, snap.runtime.live_allowed_reason
+                        snap.runtime.live_allowed,
+                        snap.runtime.dry_run,
+                        snap.runtime.live_allowed_reason
                     ),
                 },
             );
@@ -1793,7 +1860,10 @@ async fn close_once(
                 if side != "SELL" {
                     continue;
                 }
-                let cid = o.get("clientOrderId").and_then(|x| x.as_str()).unwrap_or("");
+                let cid = o
+                    .get("clientOrderId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
                 if cid == pos.tp_client_order_id || cid == pos.sl_client_order_id {
                     still_open = true;
                     break;
@@ -1814,7 +1884,8 @@ async fn close_once(
                     ts_ms: Utc::now().timestamp_millis(),
                     symbol: symbol.clone(),
                     decision: "MANUAL_CLOSE_SAFE_BLOCK".into(),
-                    reason: "sell orders still open after cancel timeout; refusing market sell".into(),
+                    reason: "sell orders still open after cancel timeout; refusing market sell"
+                        .into(),
                 },
             );
             push_state(app, btx).await;
@@ -1934,7 +2005,10 @@ async fn forget_once(
         let now = Utc::now().timestamp_millis();
 
         // Binance truth: open orders + balances.
-        let open = rest.get_open_orders(&symbol).await.unwrap_or_else(|_| serde_json::json!([]));
+        let open = rest
+            .get_open_orders(&symbol)
+            .await
+            .unwrap_or_else(|_| serde_json::json!([]));
         let arr = open.as_array().cloned().unwrap_or_default();
         let mut open_sell = 0_u32;
         for o in &arr {
@@ -2112,7 +2186,10 @@ async fn panic_once(
             let arr = open.as_array().cloned().unwrap_or_default();
             for o in arr {
                 let oid = o.get("orderId").and_then(|x| x.as_i64()).unwrap_or(0);
-                let cid = o.get("clientOrderId").and_then(|x| x.as_str()).unwrap_or("");
+                let cid = o
+                    .get("clientOrderId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
                 let side = o.get("side").and_then(|x| x.as_str()).unwrap_or("");
                 let typ = o.get("type").and_then(|x| x.as_str()).unwrap_or("");
                 if oid <= 0 {
@@ -2179,7 +2256,10 @@ async fn panic_once(
                             ts_ms: Utc::now().timestamp_millis(),
                             symbol: p.symbol.clone(),
                             decision: "PANIC_CANCEL_OCO_ERR".into(),
-                            reason: format!("listClientOrderId={} err={e:#}", p.list_client_order_id),
+                            reason: format!(
+                                "listClientOrderId={} err={e:#}",
+                                p.list_client_order_id
+                            ),
                         },
                     );
                 }
@@ -2199,7 +2279,11 @@ async fn panic_once(
             // Build a quick map asset->free
             let mut free_map: HashMap<String, f64> = HashMap::new();
             for b in balances {
-                let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let a = b
+                    .get("asset")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 if a.is_empty() {
                     continue;
                 }
@@ -2239,7 +2323,9 @@ async fn panic_once(
                             ts_ms: Utc::now().timestamp_millis(),
                             symbol: sym.clone(),
                             decision: "PANIC_SELL_REQ".into(),
-                            reason: format!("MARKET SELL qty={qty_to_sell:.8} cid={cid} (free={free_qty:.8})"),
+                            reason: format!(
+                                "MARKET SELL qty={qty_to_sell:.8} cid={cid} (free={free_qty:.8})"
+                            ),
                         },
                     );
                 }
@@ -2283,7 +2369,9 @@ async fn panic_once(
                     ts_ms: Utc::now().timestamp_millis(),
                     symbol: "*".into(),
                     decision: "PANIC_DONE".into(),
-                    reason: "panic run completed (trading remains paused; resume manually if desired)".into(),
+                    reason:
+                        "panic run completed (trading remains paused; resume manually if desired)"
+                            .into(),
                 },
             );
         }
@@ -2335,13 +2423,17 @@ fn record_blocker_symbol(
     let min = ts_ms / 60_000;
     let key = blocker_key.to_string();
 
-    let by_sym = diag._blocker_buckets_by_minute_symbol.entry(min).or_default();
+    let by_sym = diag
+        ._blocker_buckets_by_minute_symbol
+        .entry(min)
+        .or_default();
     let hm = by_sym.entry(symbol.to_string()).or_default();
     *hm.entry(key.clone()).or_insert(0) += 1;
 
     // prune to last 60 minutes
     let cutoff = min - 60;
-    diag._blocker_buckets_by_minute_symbol.retain(|k, _| *k >= cutoff);
+    diag._blocker_buckets_by_minute_symbol
+        .retain(|k, _| *k >= cutoff);
 
     // recompute per-symbol + global view
     let mut by_symbol: HashMap<String, HashMap<String, u32>> = HashMap::new();
@@ -2398,7 +2490,11 @@ async fn handle_market(
             let bid_qty: f64 = data["B"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
             let ask_qty: f64 = data["A"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
 
-            let mid = if bid > 0.0 && ask > 0.0 { (bid + ask) / 2.0 } else { 0.0 };
+            let mid = if bid > 0.0 && ask > 0.0 {
+                (bid + ask) / 2.0
+            } else {
+                0.0
+            };
             let spread_pct = if mid > 0.0 { (ask - bid) / mid } else { 0.0 };
 
             let now_ms = Utc::now().timestamp_millis();
@@ -2461,9 +2557,9 @@ async fn handle_market(
                                 ._dev15m_samples
                                 .entry(sym.clone())
                                 .or_default();
-                            samples.push(dev15m);
+                            samples.push_back(dev15m);
                             while samples.len() > win {
-                                samples.remove(0);
+                                samples.pop_front();
                             }
                             let min_n = _cfg.strategy.lane_b_quantile_min_samples.max(4).min(win);
                             if _cfg.strategy.lane_b_quantile_enabled && samples.len() >= min_n {
@@ -2476,8 +2572,10 @@ async fn handle_market(
                         if let Some(m) = s.markets.get_mut(&sym) {
                             m.ema_15m = ema15;
                             m.ema_15m_slope_pct = slope;
-                            m.last_kline_15m_close_ms =
-                                k.get("t").and_then(|x| x.as_u64()).unwrap_or(m.last_kline_15m_close_ms);
+                            m.last_kline_15m_close_ms = k
+                                .get("t")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(m.last_kline_15m_close_ms);
                             m.last_15m_close = close;
                             let buf = _cfg.strategy.trend_15m_buffer_pct.max(0.0) / 100.0;
                             m.trend_15m_ok = close >= ema15 * (1.0 - buf);
@@ -2497,8 +2595,8 @@ async fn handle_market(
                 // Binance sends many interim kline updates; updating EMA/RSI on every tick makes
                 // the indicators "too fast" and can prevent any trades for long periods.
                 let (ema, rsi) = if is_closed {
-                let ema = e.update(close);
-                let rsi = rsi_map.get_mut(&sym).unwrap().update(close);
+                    let ema = e.update(close);
+                    let rsi = rsi_map.get_mut(&sym).unwrap().update(close);
                     (Some(ema), Some(rsi))
                 } else {
                     (None, None)
@@ -2527,7 +2625,10 @@ async fn handle_market(
                     }
                     m.deviation_pct_fraction = m.deviation_pct;
                     if is_closed {
-                        m.last_kline_close_ms = k.get("t").and_then(|x| x.as_u64()).unwrap_or(m.last_kline_close_ms);
+                        m.last_kline_close_ms = k
+                            .get("t")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(m.last_kline_close_ms);
                     }
                     update_regime_fields(_cfg, m);
                 }
@@ -2542,11 +2643,7 @@ async fn handle_market(
             let sym = if let Some(s) = data.get("s").and_then(|x| x.as_str()) {
                 s.to_string()
             } else if !stream.is_empty() {
-                stream
-                    .split('@')
-                    .next()
-                    .unwrap_or("")
-                    .to_uppercase()
+                stream.split('@').next().unwrap_or("").to_uppercase()
             } else {
                 String::new()
             };
@@ -2586,10 +2683,10 @@ async fn handle_market(
 
             let mut s = app.write().await;
             if !sym.is_empty() {
-            if let Some(m) = s.markets.get_mut(&sym) {
-                m.depth_bid_usdt = bid_usdt;
-                m.depth_ask_usdt = ask_usdt;
-                m.imbalance = imbalance;
+                if let Some(m) = s.markets.get_mut(&sym) {
+                    m.depth_bid_usdt = bid_usdt;
+                    m.depth_ask_usdt = ask_usdt;
+                    m.imbalance = imbalance;
                     m.deviation_pct_fraction = m.deviation_pct;
                     update_regime_fields(_cfg, m);
                 }
@@ -4059,7 +4156,11 @@ async fn handle_user(
     // Update balances if outboundAccountPosition arrives
     let et = data.get("e").and_then(|x| x.as_str()).unwrap_or("");
     if et == "outboundAccountPosition" {
-        let arr = data.get("B").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        let arr = data
+            .get("B")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
         let mut usdt = 0.0;
         let mut btc = 0.0;
         let mut eth = 0.0;
@@ -4087,10 +4188,26 @@ async fn handle_user(
     }
     // Track orders via executionReport so positions are cleared when TP/SL hits (or entry is canceled).
     if et == "executionReport" {
-        let symbol = data.get("s").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let client_id = data.get("c").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let status = data.get("X").and_then(|x| x.as_str()).unwrap_or("").to_string(); // NEW/FILLED/CANCELED...
-        let exec_type = data.get("x").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let symbol = data
+            .get("s")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let client_id = data
+            .get("c")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let status = data
+            .get("X")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(); // NEW/FILLED/CANCELED...
+        let exec_type = data
+            .get("x")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
 
         let mut remove_list: Vec<String> = Vec::new();
         {
@@ -4140,21 +4257,22 @@ async fn handle_user(
             }
 
             if !remove_list.is_empty() {
-                s.positions.retain(|p| !remove_list.contains(&p.list_client_order_id));
+                s.positions
+                    .retain(|p| !remove_list.contains(&p.list_client_order_id));
             }
 
             if !symbol.is_empty() {
                 s.runtime.last_decision = format!("USER {}", symbol);
-                s.runtime.last_reason =
-                    format!("executionReport cid={} status={} execType={}", client_id, status, exec_type);
+                s.runtime.last_reason = format!(
+                    "executionReport cid={} status={} execType={}",
+                    client_id, status, exec_type
+                );
             }
         }
 
         push_state(app, btx).await;
         return Ok(());
     }
-
-
 
     push_state(app, btx).await;
     Ok(())
@@ -4175,7 +4293,9 @@ async fn try_trade(
         let max_ms = (cfg.bot.max_hold_minutes as i64) * 60_000;
         let mut to_close: Vec<crate::state::Position> = Vec::new();
         for p in snapshot.positions.iter() {
-            if (p.stage == "ENTRY_FILLED" || p.stage == "WORKING") && (now - p.opened_at_ms) > max_ms {
+            if (p.stage == "ENTRY_FILLED" || p.stage == "WORKING")
+                && (now - p.opened_at_ms) > max_ms
+            {
                 to_close.push(p.clone());
             }
         }
@@ -4195,7 +4315,10 @@ async fn try_trade(
                     },
                 );
             }
-            if let Err(e) = rest.cancel_order_list(&p.symbol, &p.list_client_order_id).await {
+            if let Err(e) = rest
+                .cancel_order_list(&p.symbol, &p.list_client_order_id)
+                .await
+            {
                 let mut s = app.write().await;
                 push_decision_log(
                     &mut s.diagnostics,
@@ -4228,7 +4351,10 @@ async fn try_trade(
                     if side != "SELL" {
                         continue;
                     }
-                    let cid = o.get("clientOrderId").and_then(|x| x.as_str()).unwrap_or("");
+                    let cid = o
+                        .get("clientOrderId")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
                     if cid == p.tp_client_order_id || cid == p.sl_client_order_id {
                         still_open = true;
                         break;
@@ -4243,7 +4369,9 @@ async fn try_trade(
             if !cancel_confirmed {
                 let mut s = app.write().await;
                 s.runtime.last_decision = format!("SAFE_BLOCK {}", p.symbol);
-                s.runtime.last_reason = "Time-exit blocked: open SELL orders still present after cancel_order_list".into();
+                s.runtime.last_reason =
+                    "Time-exit blocked: open SELL orders still present after cancel_order_list"
+                        .into();
                 let reason_txt = s.runtime.last_reason.clone();
                 push_decision_log(
                     &mut s.diagnostics,
@@ -4273,7 +4401,11 @@ async fn try_trade(
             let base = base_asset_from_symbol(&p.symbol);
             let mut free_qty: f64 = 0.0;
             if let Ok(v) = rest.get_account().await {
-                let arr = v.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                let arr = v
+                    .get("balances")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 for b in arr {
                     let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
                     if a == base {
@@ -4357,10 +4489,7 @@ async fn try_trade(
                 s.runtime.last_decision = format!("TIME_EXIT {}", p.symbol);
                 s.runtime.last_reason = format!(
                     "max_hold_minutes={} qty_req={:.8} qty_sold={:.8} cancel_confirmed={}",
-                    cfg.bot.max_hold_minutes,
-                    p.qty,
-                    qty_to_sell,
-                    cancel_confirmed
+                    cfg.bot.max_hold_minutes, p.qty, qty_to_sell, cancel_confirmed
                 );
                 let reason_txt = s.runtime.last_reason.clone();
                 push_decision_log(
@@ -4408,7 +4537,11 @@ async fn try_trade(
             let base = base_asset_from_symbol(&p.symbol);
             let mut free_qty: f64 = 0.0;
             if let Ok(v) = rest.get_account().await {
-                let arr = v.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                let arr = v
+                    .get("balances")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 for b in arr {
                     let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
                     if a == base {
@@ -4434,7 +4567,8 @@ async fn try_trade(
 
             if free_q <= 0.0 {
                 let mut s = app.write().await;
-                s.positions.retain(|pp| pp.list_client_order_id != p.list_client_order_id);
+                s.positions
+                    .retain(|pp| pp.list_client_order_id != p.list_client_order_id);
                 push_decision_log(
                     &mut s.diagnostics,
                     DecisionEntry {
@@ -4497,9 +4631,9 @@ async fn try_trade(
                 warn!("entry_timeout cancel_order_list failed for {sym}: {e:#}");
             }
             {
-            let mut s = app.write().await;
-            s.positions.retain(|p| p.list_client_order_id != list_cid);
-            s.runtime.last_decision = format!("CANCEL_TIMEOUT {}", sym);
+                let mut s = app.write().await;
+                s.positions.retain(|p| p.list_client_order_id != list_cid);
+                s.runtime.last_decision = format!("CANCEL_TIMEOUT {}", sym);
                 s.runtime.last_reason = format!(
                     "entry_timeout_ms={} listClientOrderId={}",
                     cfg.bot.entry_timeout_ms, list_cid
@@ -4508,8 +4642,6 @@ async fn try_trade(
             push_state(app, btx).await;
         }
     }
-
-
 
     // daily reset (UTC) — لا نستخدم last_decision كـ marker حتى لا نخرب الـ UI.
     {
@@ -4587,15 +4719,15 @@ async fn try_trade(
         if holding_enabled {
             if manual_holdings.iter().any(|h| h.symbol == *sym) {
                 if holding_policy == "block" {
-                        line = format!(
-                            "BLOCKED: manual holding detected: {} {:.8} (~${:.2}). {}",
-                            base, excess_qty, excess_value_usdt, line
-                        );
+                    line = format!(
+                        "BLOCKED: manual holding detected: {} {:.8} (~${:.2}). {}",
+                        base, excess_qty, excess_value_usdt, line
+                    );
                 } else {
-                        line = format!(
-                            "WARN: manual holding detected: {} {:.8} (~${:.2}). {}",
-                            base, excess_qty, excess_value_usdt, line
-                        );
+                    line = format!(
+                        "WARN: manual holding detected: {} {:.8} (~${:.2}). {}",
+                        base, excess_qty, excess_value_usdt, line
+                    );
                 }
             }
         }
@@ -4687,7 +4819,9 @@ async fn try_trade(
     let mut fails: Vec<String> = Vec::new();
     let rt = snap.runtime.clone();
     for sym in &cfg.bot.symbols {
-        let Some(m) = snap.markets.get(sym) else { continue; };
+        let Some(m) = snap.markets.get(sym) else {
+            continue;
+        };
         // do not open multiple positions on the same symbol
         if snap.positions.iter().any(|p| p.symbol == m.symbol) {
             continue;
@@ -4717,8 +4851,8 @@ async fn try_trade(
                     }
                     continue;
                 }
-            best = Some(sig);
-            break;
+                best = Some(sig);
+                break;
             }
             crate::strategy::Decision::NoTrade { reason } => {
                 // reset confirmation on any fail
@@ -4728,7 +4862,7 @@ async fn try_trade(
                         mm.confirm_buy_ticks = 0;
                     }
                 }
-            if fails.len() < 4 {
+                if fails.len() < 4 {
                     fails.push(format!("{} {}", m.symbol, reason));
                 }
             }
@@ -4737,13 +4871,13 @@ async fn try_trade(
 
     let Some(sig) = best else {
         {
-        let mut s = app.write().await;
-        s.runtime.last_decision = "NO_TRADE".into();
-        s.runtime.last_reason = if fails.is_empty() {
-            "No signal passed gates".into()
-        } else {
-            format!("No signal. Examples: {}", fails.join(" | "))
-        };
+            let mut s = app.write().await;
+            s.runtime.last_decision = "NO_TRADE".into();
+            s.runtime.last_reason = if fails.is_empty() {
+                "No signal passed gates".into()
+            } else {
+                format!("No signal. Examples: {}", fails.join(" | "))
+            };
             let reason_txt = s.runtime.last_reason.clone();
             push_decision_log(
                 &mut s.diagnostics,
@@ -4766,9 +4900,9 @@ async fn try_trade(
         Some(m) => m.clone(),
         None => {
             {
-            let mut s = app.write().await;
-            s.runtime.last_decision = "NO_TRADE".into();
-            s.runtime.last_reason = format!("Missing market snapshot for {symbol}");
+                let mut s = app.write().await;
+                s.runtime.last_decision = "NO_TRADE".into();
+                s.runtime.last_reason = format!("Missing market snapshot for {symbol}");
             }
             push_state(app, btx).await;
             return Ok(());
@@ -4782,7 +4916,11 @@ async fn try_trade(
         let mut to_update: Vec<(String, String, String)> = Vec::new(); // (symbol, workingCid, stage)
         for p in snapshot.positions.iter() {
             if p.stage == "WORKING" || p.stage == "CLOSING_TIME" {
-                to_update.push((p.symbol.clone(), p.working_client_order_id.clone(), p.stage.clone()));
+                to_update.push((
+                    p.symbol.clone(),
+                    p.working_client_order_id.clone(),
+                    p.stage.clone(),
+                ));
             }
         }
         drop(snapshot);
@@ -4795,11 +4933,15 @@ async fn try_trade(
                 if st == "FILLED" {
                     let mut s = app.write().await;
                     for p in s.positions.iter_mut() {
-                        if p.symbol == sym && p.working_client_order_id == cid && p.stage == "WORKING" {
+                        if p.symbol == sym
+                            && p.working_client_order_id == cid
+                            && p.stage == "WORKING"
+                        {
                             p.stage = "ENTRY_FILLED".into();
                             // idempotent increment: only when we transition
                             s.runtime.trades_today = s.runtime.trades_today.saturating_add(1);
-                            s.runtime.entry_fills_today = s.runtime.entry_fills_today.saturating_add(1);
+                            s.runtime.entry_fills_today =
+                                s.runtime.entry_fills_today.saturating_add(1);
                             push_decision_log(
                                 &mut s.diagnostics,
                                 DecisionEntry {
@@ -4815,7 +4957,8 @@ async fn try_trade(
                     push_state(app, btx).await;
                 } else if st == "REJECTED" || st == "CANCELED" || st == "EXPIRED" {
                     let mut s = app.write().await;
-                    s.positions.retain(|p| !(p.symbol == sym && p.working_client_order_id == cid));
+                    s.positions
+                        .retain(|p| !(p.symbol == sym && p.working_client_order_id == cid));
                     push_decision_log(
                         &mut s.diagnostics,
                         DecisionEntry {
@@ -4847,8 +4990,7 @@ async fn try_trade(
     let mut entry_price = rules.quantize_price_down(raw_entry);
     if entry_price >= m.ask {
         // Ensure strictly below ask
-        entry_price = rules
-            .quantize_price_down((m.ask - rules.tick_size).max(0.0));
+        entry_price = rules.quantize_price_down((m.ask - rules.tick_size).max(0.0));
     }
     if entry_price <= 0.0 {
         entry_price = rules.quantize_price_down((m.bid - rules.tick_size).max(0.0));
@@ -4877,8 +5019,8 @@ async fn try_trade(
     }
     if qty <= 0.0 || entry_price <= 0.0 {
         {
-        let mut s = app.write().await;
-        s.runtime.last_decision = "NO_TRADE".into();
+            let mut s = app.write().await;
+            s.runtime.last_decision = "NO_TRADE".into();
             s.runtime.last_reason =
                 format!("Invalid qty/price after quantize: qty={qty} price={entry_price}");
         }
@@ -4920,10 +5062,10 @@ async fn try_trade(
 
     // If not armed, keep DRY behavior (WOULD_BUY) but still respect cooldown (anti-spam).
     if !can_place_orders {
-    {
-        let mut s = app.write().await;
+        {
+            let mut s = app.write().await;
             s.runtime.last_decision = format!("WOULD_BUY {}", symbol);
-        s.runtime.last_reason = format!(
+            s.runtime.last_reason = format!(
                 "{} | qty={:.8} entry={:.8} thr={:.2}% dev={:.2}%",
                 reason,
                 qty,
@@ -4962,23 +5104,26 @@ async fn try_trade(
         // Critical: prevent duplicate entry attempts before we receive executionReport / before OCO is placed.
         // We immediately mark the symbol as in-position (WORKING) and set cooldown.
         s.runtime.last_entry_ms = now;
-        let already = s.positions.iter().any(|p| p.symbol == symbol && p.stage != "CLOSED");
+        let already = s
+            .positions
+            .iter()
+            .any(|p| p.symbol == symbol && p.stage != "CLOSED");
         if !already {
-        s.positions.push(crate::state::Position {
-            symbol: symbol.clone(),
-            side: "LONG".into(),
-            qty,
-            entry_price,
-            tp_price,
-            sl_stop,
-            sl_limit,
-            opened_at_ms: now,
-            stage: "WORKING".into(),
-            list_client_order_id: list_id.clone(),
+            s.positions.push(crate::state::Position {
+                symbol: symbol.clone(),
+                side: "LONG".into(),
+                qty,
+                entry_price,
+                tp_price,
+                sl_stop,
+                sl_limit,
+                opened_at_ms: now,
+                stage: "WORKING".into(),
+                list_client_order_id: list_id.clone(),
                 // Initial working id is the planned entry cid (may be overwritten later on fallback).
-            working_client_order_id: working_id.clone(),
-            tp_client_order_id: tp_id.clone(),
-            sl_client_order_id: sl_id.clone(),
+                working_client_order_id: working_id.clone(),
+                tp_client_order_id: tp_id.clone(),
+                sl_client_order_id: sl_id.clone(),
                 time_exit_client_order_id: None,
                 oco_list_id: None,
                 adopted: false,
@@ -5002,7 +5147,7 @@ async fn try_trade(
             },
         );
     }
-        push_state(app, btx).await;
+    push_state(app, btx).await;
 
     // place OTOCO
     // Maker->Taker fallback path (ONLY if allow_taker_entry=true):
