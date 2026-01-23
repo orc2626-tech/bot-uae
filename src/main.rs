@@ -11,6 +11,7 @@ mod ui;
 mod sessions;
 mod risk;
 mod order_flow;
+mod sim_feed;
 
 use crate::binance_rest::BinanceRest;
 use crate::binance_ws::WsEvent;
@@ -301,6 +302,12 @@ async fn main() -> anyhow::Result<()> {
     // تحميل .env (إن وجد) قبل أي قراءة للـENV
     dotenvy::dotenv().ok();
 
+    // Check for --check-binance CLI flag
+    let args: Vec<String> = std::env::args().collect();
+    if args.contains(&"--check-binance".to_string()) {
+        return check_binance_connectivity().await;
+    }
+
     tracing_subscriber::fmt()
         // Production-grade logging:
         // - If stdout is NOT a terminal (e.g., piped to `Tee-Object` into a file),
@@ -386,9 +393,14 @@ async fn main() -> anyhow::Result<()> {
     st.diagnostics.start_time_utc = start_time_utc.clone();
     st.diagnostics.http_listen_addr = bind_addr.to_string();
     st.diagnostics.instance_id = format!("pid={} start={} addr={}", pid, start_time_utc, bind_addr);
-    // Only pause if user explicitly paused OR API keys are missing.
+    // SIM mode: allow running without Binance API (synthetic market feed)
+    let sim_mode = std::env::var("AURORA_SIM_MODE").unwrap_or_default() == "YES";
+    
+    // Only pause if user explicitly paused OR (API keys are missing AND not in SIM mode).
     // Live env gating should be reflected in runtime.live_allowed*, not by pausing everything.
-    st.runtime.paused = cfg.bot.paused || !api_ready;
+    let should_pause = cfg.bot.paused || (!api_ready && !sim_mode);
+    info!("INIT: sim_mode={} api_ready={} cfg.bot.paused={} => should_pause={}", sim_mode, api_ready, cfg.bot.paused, should_pause);
+    st.runtime.paused = should_pause;
     st.runtime.dry_run = cfg.bot.dry_run;
     st.runtime.live_trading_enabled = cfg.bot.live_trading_enabled;
     st.runtime.live_env_ok = std::env::var("AURORA_LIVE").unwrap_or_default() == "YES";
@@ -1200,6 +1212,136 @@ async fn main() -> anyhow::Result<()> {
                         s.diagnostics.last_user_event_ms = Utc::now().timestamp_millis();
                     }
                 }
+            }
+        });
+    }
+
+    // Simulation feed task (only when AURORA_SIM_MODE=YES)
+    if sim_mode {
+        info!("SIM MODE enabled - starting synthetic market feed");
+        let app = app.clone();
+        let btx = btx.clone();
+        let cfg_sim = cfg.clone();
+        let rules_sim = rules.clone();
+        tokio::spawn(async move {
+            use crate::sim_feed::SimFeed;
+            let mut feed = SimFeed::new();
+            let mut tick_count = 0_u64;
+            
+            // Give initial USDT balance for simulation
+            {
+                let mut s = app.write().await;
+                s.account.usdt_free = 550.0; // Starting capital
+                s.account.balances_free.insert("USDT".to_string(), 550.0);
+            }
+            
+            loop {
+                tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
+                feed.tick_all();
+                tick_count += 1;
+                
+                let now_ms = Utc::now().timestamp_millis();
+                
+                {
+                    let mut s = app.write().await;
+                    s.diagnostics.last_market_tick_ms = now_ms;
+                    s.diagnostics.market_ws_connected = true;
+                    
+                    // Update market state from simulation feed
+                    for (symbol, sim) in &feed.markets {
+                        if let Some(m) = s.markets.get_mut(symbol) {
+                            m.bid = sim.bid;
+                            m.ask = sim.ask;
+                            m.last_price = sim.price;
+                            m.ema = sim.ema;
+                            m.ema_15m = sim.ema_15m;
+                            m.rsi = sim.rsi;
+                            m.vpin = sim.vpin;
+                            m.depth_bid_usdt = sim.depth_bid_usdt;
+                            m.depth_ask_usdt = sim.depth_ask_usdt;
+                            m.buy_usdt_60s = sim.buy_usdt_60s;
+                            m.sell_usdt_60s = sim.sell_usdt_60s;
+                            m.spread_pct = sim.spread_pct();
+                            m.imbalance = sim.imbalance();
+                            m.dev_below_ema_pct = sim.dev_below_ema_pct();
+                            m.indicators_ready = tick_count > 10; // Warmup period
+                            m.seeded_candles = tick_count.min(200) as u32;
+                            m.trend_15m_ok = sim.trend_up;
+                            m.atr_pct = 0.3; // Reasonable ATR for simulation
+                            
+                            // Update regime fields
+                            update_regime_fields(&cfg_sim, m);
+                        }
+                    }
+                    
+                    // Update session state
+                    let session_cfg = crate::sessions::SessionConfig::default();
+                    s.session = crate::sessions::get_current_session(&session_cfg, Utc::now());
+                    
+                    // Update blocked_reason based on current gates
+                    let snap = s.clone();
+                    drop(s);
+                    
+                    // Run strategy decision to update blocked_reason
+                    if tick_count > 10 {
+                        let mut s = app.write().await;
+                        
+                        // Check gates and update blocked_reason
+                        if s.runtime.kill_switch {
+                            s.runtime.blocked_reason = "KILL_SWITCH".into();
+                        } else if s.runtime.paused {
+                            s.runtime.blocked_reason = "PAUSED".into();
+                        } else if !s.session.is_trading_allowed {
+                            s.runtime.blocked_reason = "SESSION_BLOCKED".into();
+                        } else if s.runtime.trades_today >= s.runtime.max_trades_per_day {
+                            s.runtime.blocked_reason = "DAILY_CAP_REACHED".into();
+                        } else {
+                            // Check per-symbol blockers
+                            let mut any_pass = false;
+                            let mut last_blocker = String::new();
+                            for (sym, m) in &s.markets {
+                                if m.spread_pct > cfg_sim.quality.max_spread_pct {
+                                    last_blocker = "SPREAD_BLOCKED".into();
+                                } else if m.vpin > m.vpin_limit {
+                                    last_blocker = "VPIN".into();
+                                } else if m.rsi > cfg_sim.strategy.rsi_buy {
+                                    last_blocker = "RSI".into();
+                                } else if m.dev_below_ema_pct < cfg_sim.strategy.min_deviation_pct * 100.0 {
+                                    last_blocker = "DEV_LT_THR".into();
+                                } else if !m.trend_15m_ok && cfg_sim.strategy.trend_15m_enabled {
+                                    last_blocker = "TREND15M_BLOCK".into();
+                                } else {
+                                    any_pass = true;
+                                }
+                            }
+                            s.runtime.blocked_reason = if any_pass { String::new() } else { last_blocker };
+                        }
+                        
+                        // Record blocker stats
+                        let blocker = if s.runtime.blocked_reason.is_empty() {
+                            "PASS".to_string()
+                        } else {
+                            s.runtime.blocked_reason.clone()
+                        };
+                        let minute = now_ms / 60_000;
+                        let bucket = s.diagnostics._blocker_buckets_by_minute.entry(minute).or_default();
+                        *bucket.entry(blocker).or_insert(0) += 1;
+                        
+                        // Aggregate last 60 minutes
+                        let cutoff = minute - 60;
+                        s.diagnostics._blocker_buckets_by_minute.retain(|k, _| *k > cutoff);
+                        let mut agg: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+                        for (_, b) in &s.diagnostics._blocker_buckets_by_minute {
+                            for (k, v) in b {
+                                *agg.entry(k.clone()).or_insert(0) += v;
+                            }
+                        }
+                        s.diagnostics.blocker_counts_60m = agg;
+                    }
+                }
+                
+                // Push state to UI
+                push_state(&app, &btx).await;
             }
         });
     }
@@ -2065,9 +2207,9 @@ async fn panic_once(
         let mut s = app.write().await;
         if !s.panic_queue.is_empty() {
             reqs.append(&mut s.panic_queue);
+            // Only pause during actual panic runs, not on every check.
+            s.runtime.paused = true;
         }
-        // Always keep trading paused during panic runs.
-        s.runtime.paused = true;
     }
     if reqs.is_empty() {
         return Ok(());
@@ -5291,5 +5433,199 @@ async fn try_trade(
     }
     push_state(app, btx).await;
 
+    Ok(())
+}
+
+/// Safe Binance connectivity check - calls public endpoints only, NEVER places orders.
+/// Usage: cargo run -- --check-binance
+async fn check_binance_connectivity() -> anyhow::Result<()> {
+    println!();
+    println!("========================================");
+    println!("  AURORA Spot Nexus - Binance Check");
+    println!("========================================");
+    println!();
+    
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    
+    // Test 1: Ping endpoint (public, no auth)
+    print!("[*] Testing Binance API ping... ");
+    match client.get("https://api.binance.com/api/v3/ping").send().await {
+        Ok(resp) => {
+            if resp.status().as_u16() == 451 {
+                println!("BLOCKED (HTTP 451)");
+                println!();
+                println!("[-] ERROR: Binance is blocked from your region/IP");
+                println!("    Your location is restricted according to Binance Terms of Service.");
+                println!("    You may need a VPN or different network to access Binance.");
+                println!();
+                return Ok(());
+            } else if resp.status().is_success() {
+                println!("OK");
+            } else {
+                println!("FAILED (HTTP {})", resp.status());
+            }
+        }
+        Err(e) => {
+            println!("FAILED: {}", e);
+            println!();
+            println!("[-] ERROR: Cannot reach Binance API");
+            println!("    Check your internet connection.");
+            println!();
+            return Ok(());
+        }
+    }
+    
+    // Test 2: Server time (public, no auth)
+    print!("[*] Testing Binance server time... ");
+    match client.get("https://api.binance.com/api/v3/time").send().await {
+        Ok(resp) => {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(server_time) = json.get("serverTime").and_then(|v| v.as_i64()) {
+                        let dt = chrono::DateTime::from_timestamp_millis(server_time)
+                            .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        println!("OK ({})", dt);
+                    } else {
+                        println!("OK");
+                    }
+                } else {
+                    println!("OK");
+                }
+            } else {
+                println!("FAILED (HTTP {})", resp.status());
+            }
+        }
+        Err(e) => println!("FAILED: {}", e),
+    }
+    
+    // Test 3: Exchange info for configured symbols (public, no auth)
+    print!("[*] Testing exchange info... ");
+    let symbols = vec!["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"];
+    let symbols_param = serde_json::to_string(&symbols).unwrap_or_default();
+    let url = format!("https://api.binance.com/api/v3/exchangeInfo?symbols={}", 
+        urlencoding::encode(&symbols_param));
+    match client.get(&url).send().await {
+        Ok(resp) => {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(syms) = json.get("symbols").and_then(|v| v.as_array()) {
+                        println!("OK ({} symbols)", syms.len());
+                    } else {
+                        println!("OK");
+                    }
+                } else {
+                    println!("OK");
+                }
+            } else {
+                println!("FAILED (HTTP {})", resp.status());
+            }
+        }
+        Err(e) => println!("FAILED: {}", e),
+    }
+    
+    // Test 4: Check if API keys are configured (don't print them!)
+    println!();
+    print!("[*] Checking API key configuration... ");
+    let api_key = std::env::var("BINANCE_API_KEY").ok();
+    let api_secret = std::env::var("BINANCE_API_SECRET").ok();
+    
+    if api_key.is_some() && api_secret.is_some() {
+        println!("CONFIGURED (keys hidden)");
+        
+        // Test 5: Account info (requires auth, but read-only)
+        print!("[*] Testing authenticated account access... ");
+        
+        let cfg = match load_config("config.toml") {
+            Ok(c) => c,
+            Err(e) => {
+                println!("SKIPPED (config error: {})", e);
+                println!();
+                return Ok(());
+            }
+        };
+        
+        let rest = BinanceRest::new(
+            cfg.binance.rest_base.clone(),
+            api_key.unwrap(),
+            api_secret.unwrap(),
+            cfg.bot.recv_window_ms,
+        );
+        
+        match rest.get_account().await {
+            Ok(account) => {
+                println!("OK");
+                println!();
+                println!("[+] Account Summary:");
+                
+                // Extract canTrade and canWithdraw from JSON
+                let can_trade = account.get("canTrade").and_then(|v| v.as_bool()).unwrap_or(false);
+                let can_withdraw = account.get("canWithdraw").and_then(|v| v.as_bool()).unwrap_or(false);
+                println!("    - Can Trade: {}", can_trade);
+                println!("    - Can Withdraw: {}", can_withdraw);
+                
+                // Extract balances and find USDT + non-zero balances
+                if let Some(balances) = account.get("balances").and_then(|v| v.as_array()) {
+                    let mut usdt_free = 0.0;
+                    let mut non_zero: Vec<(String, f64)> = Vec::new();
+                    
+                    for b in balances {
+                        let asset = b.get("asset").and_then(|v| v.as_str()).unwrap_or("");
+                        let free: f64 = b.get("free").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                        
+                        if asset == "USDT" {
+                            usdt_free = free;
+                        }
+                        if free > 0.0001 {
+                            non_zero.push((asset.to_string(), free));
+                        }
+                    }
+                    
+                    println!("    - USDT Balance: {:.2}", usdt_free);
+                    
+                    if !non_zero.is_empty() {
+                        println!("    - Non-zero balances:");
+                        for (asset, balance) in non_zero {
+                            println!("      {} = {:.8}", asset, balance);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let err_str = format!("{}", e);
+                if err_str.contains("451") {
+                    println!("BLOCKED (HTTP 451)");
+                    println!();
+                    println!("[-] Binance API is blocked from your region/IP");
+                } else if err_str.contains("-2015") {
+                    println!("FAILED (Invalid API key)");
+                    println!();
+                    println!("[-] Your API key is invalid or has been revoked");
+                } else if err_str.contains("-1022") {
+                    println!("FAILED (Invalid signature)");
+                    println!();
+                    println!("[-] Your API secret may be incorrect");
+                } else {
+                    println!("FAILED: {}", e);
+                }
+            }
+        }
+    } else {
+        println!("NOT CONFIGURED");
+        println!();
+        println!("[!] To enable trading, set environment variables:");
+        println!("    BINANCE_API_KEY=your_key");
+        println!("    BINANCE_API_SECRET=your_secret");
+    }
+    
+    // Summary
+    println!();
+    println!("========================================");
+    println!("  Check Complete - NO orders placed");
+    println!("========================================");
+    println!();
+    
     Ok(())
 }

@@ -1,17 +1,31 @@
 /target/
 **/*.rs.bk
 
-# secrets
+# secrets - NEVER commit these
 .env
-.env.*
+.env.local
+.env.*.local
+!.env.example
 
 # runtime artifacts
 logs/
+artifacts/
 data/
 tmp/
 replay/recordings/
 *.log
+
+# OS files
 .DS_Store
 Thumbs.db
+
+# Node.js
 node_modules/
 dashboard_v2/node_modules/
+dashboard_v2/dist/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
