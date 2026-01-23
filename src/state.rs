@@ -1,0 +1,389 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ManualHolding {
+    pub symbol: String,
+    pub asset: String,
+    pub qty: f64,
+    pub value_usdt: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DecisionEntry {
+    pub ts_ms: i64,
+    pub symbol: String,
+    pub decision: String, // NO_TRADE / TRY_BUY / IN_POSITION / BLOCKED
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Diagnostics {
+    /// Unique identifier for this running process instance (to avoid mixing multiple running bots).
+    /// Format: "pid=<n> start=<utc> addr=<host:port>".
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub start_time_utc: String,
+    #[serde(default)]
+    pub http_listen_addr: String,
+    pub server_time_utc: String,
+    pub last_market_tick_ms: i64,
+    pub last_user_event_ms: i64,
+    pub last_market_tick_age_ms: i64,
+    pub last_user_event_age_ms: i64,
+    /// Market WS connection status (Binance market streams).
+    #[serde(default)]
+    pub market_ws_connected: bool,
+    /// Number of times we've reconnected the market WS stream in this process lifetime.
+    #[serde(default)]
+    pub market_ws_reconnects: u64,
+    /// Last market WS connect time (ms since epoch).
+    #[serde(default)]
+    pub last_market_ws_connect_ms: i64,
+    /// Last market WS error (best-effort, no secrets).
+    #[serde(default)]
+    pub last_market_ws_error: String,
+    /// REST time sync offset (serverTime - localTime), ms. Applied to signed requests.
+    #[serde(default)]
+    pub rest_time_offset_ms: i64,
+    /// Last time we successfully synced server time via REST (/api/v3/time), ms since epoch.
+    #[serde(default)]
+    pub rest_last_time_sync_ms: i64,
+    pub heartbeat_seq: u64,
+    pub decision_log: Vec<DecisionEntry>, // last N
+    /// Rolling blocker counts for the last ~60 minutes (aggregated across symbols).
+    /// Keys are short reason categories like ABOVE_EMA / TREND15M_BLOCK / RSI / DEV_LT_THR.
+    #[serde(default)]
+    pub blocker_counts_60m: HashMap<String, u32>,
+    /// Rolling blocker counts for the last ~60 minutes, per symbol.
+    #[serde(default)]
+    pub blocker_counts_60m_by_symbol: HashMap<String, HashMap<String, u32>>,
+    /// Internal buckets keyed by UTC minute; not exposed to API (keeps JSON small).
+    #[serde(skip, default)]
+    pub _blocker_buckets_by_minute: HashMap<i64, HashMap<String, u32>>,
+    /// Internal per-symbol buckets keyed by UTC minute; not exposed to API (keeps JSON small).
+    #[serde(skip, default)]
+    pub _blocker_buckets_by_minute_symbol: HashMap<i64, HashMap<String, HashMap<String, u32>>>,
+
+    /// Internal rolling samples for 15m dislocation (dev below EMA15m, percent).
+    /// Used for percentile gates (e.g. P85) to avoid "normal downtrend noise" entries.
+    #[serde(skip, default)]
+    pub _dev15m_samples: HashMap<String, Vec<f64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ExposureSummary {
+    pub exposures: usize,
+    pub bot_positions: usize,
+    pub manual_holdings: usize,
+    pub max_open_positions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MarketTop {
+    pub symbol: String,
+
+    pub bid: f64,
+    pub ask: f64,
+    pub bid_qty: f64,
+    pub ask_qty: f64,
+    pub spread_pct: f64,
+
+    // depth20 snapshots
+    pub depth_bid_usdt: f64,
+    pub depth_ask_usdt: f64,
+    pub imbalance: f64, // (bid-ask)/(bid+ask)
+
+    // flow
+    pub buy_usdt_60s: f64,
+    pub sell_usdt_60s: f64,
+    pub vpin: f64,
+    /// Effective VPIN limit used by the strategy (may be adaptive).
+    #[serde(default)]
+    pub vpin_limit: f64,
+    /// Internal timestamp for exponential-decay "last 60s" flow approximation.
+    /// Not required by UI, but keeps buy/sell_usdt_60s meaningful as a rolling window.
+    #[serde(default)]
+    pub flow_last_ms: i64,
+    /// Per-symbol consecutive confirmation ticks for entry (anti-fakeout).
+    #[serde(default)]
+    pub confirm_buy_ticks: u32,
+
+    // indicators
+    pub ema: f64,
+    /// 15m EMA used for trend filter (macro direction).
+    #[serde(default)]
+    pub ema_15m: f64,
+    /// 15m EMA slope (percent) between the last two closed 15m candles.
+    #[serde(default)]
+    pub ema_15m_slope_pct: f64,
+    /// Last closed 15m kline open time (ms).
+    #[serde(default)]
+    pub last_kline_15m_close_ms: u64,
+    /// Last closed 15m candle close price (for transparency / debugging).
+    #[serde(default)]
+    pub last_15m_close: f64,
+    /// Derived trend flag (true when 15m trend is considered bullish).
+    #[serde(default)]
+    pub trend_15m_ok: bool,
+    /// 15m directional deviation below EMA15m (percent). Example: 0.80 means 0.80% below EMA15m.
+    #[serde(default)]
+    pub dev_below_ema15m_pct: f64,
+    /// Rolling P85 (85th percentile) of dev_below_ema15m_pct for this symbol (computed from recent 15m closes).
+    #[serde(default)]
+    pub dev15m_p85: f64,
+    /// Regime lane: "A" = trend/pullback, "B" = absorption-reversion (when trend is not OK).
+    #[serde(default)]
+    pub lane: String,
+    /// Lane B: absorption confirmation score (0..3).
+    #[serde(default)]
+    pub lane_b_absorb_score: u32,
+    #[serde(default)]
+    pub lane_b_flow_flip: bool,
+    #[serde(default)]
+    pub lane_b_price_reclaim: bool,
+    #[serde(default)]
+    pub lane_b_bid_depth_strong: bool,
+    pub rsi: f64,
+    #[serde(default)]
+    pub indicators_ready: bool,
+    #[serde(default)]
+    pub seeded_candles: u32,
+    #[serde(default)]
+    pub last_kline_close_ms: u64,
+    /// Long-only directional deviation (percent number). Example: 0.07 means 0.07% below EMA.
+    #[serde(default)]
+    pub dev_below_ema_pct: f64,
+    #[serde(default)]
+    pub atr_pct: f64, // percent, e.g. 0.32 means 0.32%
+    #[serde(default)]
+    pub dynamic_threshold_pct: f64, // percent (pre-clamp / before policy), for debugging
+    #[serde(default)]
+    pub final_threshold_pct: f64, // percent, e.g. 0.62 means 0.62%
+    #[serde(default)]
+    pub deviation_pct_fraction: f64, // fraction, e.g. 0.0013 means 0.13%
+    #[serde(default)]
+    pub final_threshold_pct_percent: f64, // percent copy for explicit units
+    #[serde(default)]
+    pub why_not: String, // per-symbol debug reason
+    /// Primary blocker category for this symbol (derived from the real strategy gate order).
+    /// Examples: "TREND15M_BLOCK", "ABOVE_EMA", "DEV_LT_THR", "RSI", "PASS".
+    #[serde(default)]
+    pub primary_blocker: String,
+    /// Optional additional blockers/hints (not guaranteed exhaustive).
+    #[serde(default)]
+    pub secondary_blockers: Vec<String>,
+
+    /// Spot balance truth for the base asset of this symbol (from REST /api/v3/account).
+    #[serde(default)]
+    pub base_free: f64,
+    #[serde(default)]
+    pub base_locked: f64,
+    #[serde(default)]
+    pub base_total: f64,
+
+    /// Open orders truth for this symbol (from REST /api/v3/openOrders).
+    #[serde(default)]
+    pub open_orders_count: u32,
+    #[serde(default)]
+    pub open_sell_orders_count: u32,
+    /// If the last openOrders REST call failed, store the error string here (best-effort).
+    #[serde(default)]
+    pub open_orders_last_error: String,
+    pub last_price: f64,
+    pub deviation_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Position {
+    pub symbol: String,
+    pub side: String, // "LONG" (Spot long-only)
+
+    // sizing
+    pub qty: f64,
+    pub entry_price: f64,
+
+    // exits
+    pub tp_price: f64,
+    pub sl_stop: f64,
+    pub sl_limit: f64,
+
+    // lifecycle
+    pub opened_at_ms: i64,
+    pub stage: String, // "WORKING" | "ENTRY_FILLED" | "CLOSED" | "CANCELED"
+
+    // client ids (so we can match executionReport reliably)
+    pub list_client_order_id: String,
+    pub working_client_order_id: String,
+    pub tp_client_order_id: String,
+    pub sl_client_order_id: String,
+    /// Optional client id for time-exit (market sell) so we can mark CLOSED_TIME on executionReport.
+    #[serde(default)]
+    pub time_exit_client_order_id: Option<String>,
+
+    // exchange ids (optional)
+    pub oco_list_id: Option<i64>,
+
+    /// If true, this position was adopted from an existing Spot holding (not opened by the bot).
+    #[serde(default)]
+    pub adopted: bool,
+    /// Whether the bot has placed/confirmed an OCO (TP/SL) for this position.
+    #[serde(default)]
+    pub oco_active: bool,
+    /// Whether this entry fill has already been counted into runtime counters (prevents double-counting).
+    #[serde(default)]
+    pub entry_counted: bool,
+    /// Human-readable note (e.g., "adopted: live not allowed, no OCO placed").
+    #[serde(default)]
+    pub note: String,
+    /// Throttle for OCO backfill attempts (ms since epoch). Prevents repeated REST calls/spam.
+    #[serde(default)]
+    pub last_oco_attempt_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdoptRequest {
+    pub symbol: String,
+    #[serde(default)]
+    pub place_oco: bool,
+    #[serde(default)]
+    pub ts_ms: i64,
+}
+
+impl Default for AdoptRequest {
+    fn default() -> Self {
+        Self {
+            symbol: "".into(),
+            place_oco: true,
+            ts_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloseRequest {
+    pub symbol: String,
+    #[serde(default)]
+    pub ts_ms: i64,
+}
+
+impl Default for CloseRequest {
+    fn default() -> Self {
+        Self {
+            symbol: "".into(),
+            ts_ms: 0,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BotRuntime {
+    pub paused: bool,
+    pub kill_switch: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub live_trading_enabled: bool,
+    #[serde(default)]
+    pub live_env_ok: bool,
+    /// "DISARMED" | "ARMED"
+    #[serde(default)]
+    pub live_trading: String,
+    #[serde(default)]
+    pub live_allowed: bool,
+    #[serde(default)]
+    pub live_allowed_reason: String,
+    pub trades_today: u32,
+    #[serde(default)]
+    pub signals_today: u32,
+    /// Filled entry BUY count today (real fills only).
+    #[serde(default)]
+    pub entry_fills_today: u32,
+    /// Filled exit SELL count today (real fills only: TP/SL/time-exit/manual-exit).
+    #[serde(default)]
+    pub exit_fills_today: u32,
+    pub last_entry_ms: i64,
+    pub last_decision: String,
+    pub last_reason: String,
+
+    // عرض إعدادات مباشرة في المنصة (mirror)
+    pub max_trades_per_day: u32,
+    pub min_seconds_between_entries: u64,
+    pub max_open_positions: u32,
+
+    // Holding awareness runtime settings (mutable via UI)
+    #[serde(default)]
+    pub holding_awareness_enabled: bool,
+    #[serde(default)]
+    pub holding_min_usdt_value: f64,
+    /// "block" | "warn"
+    #[serde(default)]
+    pub holding_policy: String,
+
+    // 내부적으로 فقط: نستخدمه لإعادة تعيين trades_today يوميًا بدون العبث بـ last_decision
+    #[serde(default)]
+    pub last_reset_day_utc: String,
+
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AccountSnap {
+    pub usdt_free: f64,
+    pub btc_free: f64,
+    pub eth_free: f64,
+    #[serde(default)]
+    pub balances_free: HashMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppState {
+    pub markets: HashMap<String, MarketTop>,
+    pub positions: Vec<Position>,
+    pub runtime: BotRuntime,
+    pub account: AccountSnap,
+    #[serde(default)]
+    pub manual_holdings: Vec<ManualHolding>,
+    #[serde(default)]
+    pub per_symbol_debug: HashMap<String, String>,
+    #[serde(default)]
+    pub diagnostics: Diagnostics,
+    #[serde(default)]
+    pub exposure_summary: ExposureSummary,
+
+    /// Control-plane queue for "Adopt & Manage" requests.
+    /// Internal only: not exposed in /api/state.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub adopt_queue: Vec<AdoptRequest>,
+    /// Control-plane queue for manual close requests.
+    /// Internal only: not exposed in /api/state.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub close_queue: Vec<CloseRequest>,
+
+    /// Control-plane: request an immediate REST reconciliation (helps clear stuck exposure quickly).
+    /// Internal only: not exposed in /api/state.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub reconcile_requested: bool,
+
+    /// Control-plane: request to forget a stale internal position (ONLY if Binance truth says it's closed).
+    /// Internal only: not exposed in /api/state.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub forget_queue: Vec<ForgetRequest>,
+
+    /// Control-plane: panic button (cancel orders, optionally flatten).
+    /// Internal only: not exposed in /api/state.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub panic_queue: Vec<PanicRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForgetRequest {
+    pub symbol: String,
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanicRequest {
+    pub mode: String,           // "cancel" | "flatten"
+    pub include_manual: bool,   // if true, also sell manual holdings for tracked symbols
+    pub ts_ms: i64,
+}

@@ -1,0 +1,120 @@
+[app]
+http_addr = "0.0.0.0:8080"
+
+[binance]
+rest_base = "https://api.binance.com"
+market_ws_base = "wss://stream.binance.com:9443"
+ws_api_base = "wss://ws-api.binance.com:443/ws-api/v3"
+api_key_env = "BINANCE_API_KEY"
+api_secret_env = "BINANCE_API_SECRET"
+
+[bot]
+# Enable 2 symbols (Spot long-only). Note: with max_open_positions=1, bot will hold at most ONE exposure at a time.
+symbols = ["BTCUSDT", "ETHUSDT"]
+max_open_positions = 1
+max_trades_per_day = 15
+min_seconds_between_entries = 45
+entry_timeout_ms = 120000
+entry_fill_timeout_ms = 10000
+allow_taker_entry = true
+fallback_to_market = true
+max_slippage_bps = 25.0
+max_hold_minutes = 20
+# Professional default: simulate first, then ARM explicitly from UI + env gates.
+dry_run = true
+live_trading_enabled = false
+
+# Holding awareness (Spot exposure)
+holding_awareness_enabled = true
+holding_min_usdt_value = 20.0
+# holding_block_mode: "blockNewBuys" | "warnOnly"
+# (also accepts legacy values: "BlockNewBuys" | "WarnOnly")
+holding_block_mode = "blockNewBuys"
+
+# حمايات قابلة للتعطيل
+max_notional_per_trade = 18.0
+# 0 = تعطيل (حسب رغبتك)
+daily_loss_limit_pct = 0.0
+paused = false
+
+# Safety note: live arming is additionally gated by ENV: AURORA_LIVE_OK=YES and AURORA_LIVE=YES.
+# Keep this OFF by default to avoid accidental live orders.
+live_enabled = false
+
+# Optional: Session/Liquidity regime filter (OFF افتراضيًا)
+session_filter_enabled = false
+
+# recvWindow لطلبات Binance الموقعة
+recv_window_ms = 5000
+
+[strategy]
+ema_period = 20
+rsi_period = 14
+# Less strict than 50 to avoid 24h silence in trending markets (still long-only dip-buy under EMA)
+rsi_buy = 65.0
+confirm_ticks = 2
+
+# Multi-timeframe: 15m trend filter (macro) + 1m trigger (micro)
+trend_15m_enabled = true
+trend_15m_ema_period = 50
+trend_15m_min_slope_pct = 0.0
+trend_15m_buffer_pct = 0.40
+ema_pullback_band_pct = 0.30
+
+# Lane B (mean-reversion / absorption) safety slope gate:
+# Slightly relaxed to avoid "almost-pass" blocks like slope15m=-0.052% vs -0.050%.
+lane_b_min_slope_pct = -0.0600
+lane_b_max_ema15m_dist_pct = 1.40
+lane_b_max_ema15m_dist_pct_eth = 2.20
+
+# VPIN soft/hard zone for Lane B:
+# - allow micro entries when VPIN is slightly above the adaptive limit (soft), but block hard above (hard).
+lane_b_vpin_soft_mult = 1.05
+lane_b_vpin_hard_mult = 1.15
+lane_b_p85_nearmiss_gap_pct = 0.06
+
+min_deviation_pct = 0.0035
+max_deviation_pct = 0.035
+
+tp_pct = 0.0065
+sl_stop_pct = 0.0045
+sl_limit_extra_pct = 0.0012
+
+# Regime-adaptive threshold (recommended ON to avoid 24h no-trade)
+regime_adaptive_enabled = true
+atr_period = 14
+atr_multiplier = 1.6
+thr_floor_pct = 0.05
+thr_cap_pct = 0.40
+atr_fallback_pct = 0.25
+spread_penalty_k = 0.5
+depth_penalty_pct = 0.05
+liq_penalty_k = 0.5
+session_boost_pct = 0.10
+
+[quality]
+# بوابة التكلفة/السيولة
+max_spread_pct = 0.0007
+min_depth_usdt = 15000.0
+# Optional per-symbol min depth (USDT)
+min_depth_usdt_btc = 20000.0
+min_depth_usdt_eth = 12000.0
+depth_levels = 20
+# Orderflow validation (entry filters)
+min_imbalance = 0.05
+max_vpin_for_entry = 0.25
+min_flow_usdt_60s = 3000.0
+
+# Toxic flow (VPIN-lite)
+vpin_window = 20
+max_vpin = 0.75
+vpin_adaptive_enabled = true
+vpin_limit_min = 0.55
+vpin_limit_max = 0.75
+vpin_flow_scale_usdt = 20000.0
+# When allow_taker_entry=true, require some ask depth too (scaled). Keeps BTC from being blocked by thin ask snapshots.
+min_taker_depth_multiplier = 0.10
+vpin_bucket_usdt_btc = 25000.0
+vpin_bucket_usdt_eth = 12000.0
+
+

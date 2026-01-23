@@ -1,0 +1,5253 @@
+mod binance_rest;
+mod binance_ws;
+mod config;
+mod indicators;
+mod exchange_rules;
+mod state;
+mod strategy;
+mod web;
+mod events;
+mod ui;
+
+use crate::binance_rest::BinanceRest;
+use crate::binance_ws::WsEvent;
+use crate::config::load_config;
+use crate::indicators::{Ema, Rsi, WilderAtr};
+use crate::exchange_rules::{parse_exchange_info, SymbolRules};
+use crate::state::{AppState, DecisionEntry, ManualHolding, MarketTop};
+
+use chrono::Utc;
+use std::io::IsTerminal;
+use std::{collections::{HashMap, HashSet}, sync::Arc};
+use tokio::sync::{broadcast, mpsc, RwLock};
+use tracing::{info, warn};
+
+fn bind_addr(cfg: &crate::config::Config) -> String {
+    // Root-cause fix (Windows): if port 8080 is locked by an elevated/stuck process, we must be able to run on a different port.
+    // Priority: ENV override > config.toml [app].http_addr
+    std::env::var("AURORA_HTTP_ADDR").unwrap_or_else(|_| cfg.app.http_addr.clone())
+}
+
+fn approx_zero_qty(q: f64, step_size: f64) -> bool {
+    let eps = step_size.abs().max(1e-12) * 0.5;
+    q.abs() <= eps
+}
+
+fn parse_f64_str(v: &serde_json::Value, key: &str) -> f64 {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0.0)
+}
+
+fn percentile_from_samples(samples: &[f64], p: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut v: Vec<f64> = samples.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pp = p.clamp(0.0, 1.0);
+    let idx = ((v.len() - 1) as f64 * pp).round() as usize;
+    v[idx.min(v.len() - 1)]
+}
+
+fn base_asset_from_symbol(symbol: &str) -> String {
+    // For this MVP we only trade USDT-quoted symbols.
+    // Example: BTCUSDT -> BTC
+    symbol
+        .strip_suffix("USDT")
+        .unwrap_or(symbol)
+        .to_string()
+}
+
+fn push_decision_log(diag: &mut crate::state::Diagnostics, entry: DecisionEntry) {
+    // keep last 20
+    if let Some(last) = diag.decision_log.last() {
+        if last.symbol == entry.symbol && last.decision == entry.decision && last.reason == entry.reason {
+            return; // don't spam duplicates
+        }
+    }
+    // Also emit to logs (production-grade): decisions are high-signal and should be visible in log files.
+    // This is rate-limited by the duplicate suppression above + the "last 20" window.
+    tracing::info!(
+        target: "aurora_decision",
+        ts_ms = entry.ts_ms,
+        symbol = %entry.symbol,
+        decision = %entry.decision,
+        reason = %entry.reason
+    );
+    diag.decision_log.push(entry);
+    while diag.decision_log.len() > 20 {
+        diag.decision_log.remove(0);
+    }
+}
+
+fn min_depth_for_symbol(cfg: &crate::config::Config, symbol: &str) -> f64 {
+    match symbol {
+        "BTCUSDT" => cfg.quality.min_depth_usdt_btc.unwrap_or(cfg.quality.min_depth_usdt),
+        "ETHUSDT" => cfg.quality.min_depth_usdt_eth.unwrap_or(cfg.quality.min_depth_usdt),
+        _ => cfg.quality.min_depth_usdt,
+    }
+}
+
+fn update_regime_fields(cfg: &crate::config::Config, m: &mut MarketTop) {
+    // Always populate explicit unit fields
+    m.deviation_pct_fraction = m.deviation_pct;
+
+    // Long-only directional deviation (percent) for display/debug
+    // Uses dev_below_ema_pct so "dev" is only non-zero when price is below EMA.
+    let dev_percent = m.dev_below_ema_pct.max(0.0);
+    let dev15m_percent = m.dev_below_ema15m_pct.max(0.0);
+    let spread_percent = m.spread_pct * 100.0;
+    // Depth gate for "why_not" should match the strategy logic:
+    // always require bid depth; if allow_taker_entry=true require scaled ask depth.
+    let min_depth = min_depth_for_symbol(cfg, &m.symbol);
+    let bid_ok = m.depth_bid_usdt >= min_depth;
+    let ask_ok = if cfg.bot.allow_taker_entry {
+        let mult = cfg.quality.min_taker_depth_multiplier.max(0.0).min(1.0);
+        m.depth_ask_usdt >= (min_depth * mult)
+    } else {
+        true
+    };
+    let depth_ok = bid_ok && ask_ok;
+
+    // Adaptive VPIN limit (driven by recent flow), exposed for transparency.
+    let flow = (m.buy_usdt_60s + m.sell_usdt_60s).max(0.0);
+    let mut vpin_limit = cfg.quality.max_vpin;
+    if cfg.quality.vpin_adaptive_enabled {
+        let min_l = cfg.quality.vpin_limit_min;
+        let max_l = cfg.quality.vpin_limit_max.max(min_l);
+        let scale = cfg.quality.vpin_flow_scale_usdt.max(1.0);
+        let x = (flow / scale).max(0.0);
+        // Smooth 0..1 without exp(): t = x/(1+x)
+        let t = x / (1.0 + x);
+        vpin_limit = min_l + (max_l - min_l) * t;
+    }
+    m.vpin_limit = vpin_limit;
+
+    // ATR% should be set from Wilder ATR on candle close; fallback small safe value.
+    let atr_pct = if m.atr_pct > 0.0 {
+        m.atr_pct
+    } else {
+        cfg.strategy.atr_fallback_pct
+    };
+    if m.atr_pct <= 0.0 {
+        m.atr_pct = atr_pct;
+    }
+
+    // Lane hint + Lane B absorption flags (for transparency; the real decision uses strategy::decide()).
+    let lane = if cfg.strategy.trend_15m_enabled && !m.trend_15m_ok && cfg.strategy.lane_b_enabled {
+        "B"
+    } else {
+        "A"
+    };
+    m.lane = lane.to_string();
+    if lane == "B" {
+        let mid = (m.bid + m.ask) * 0.5;
+        let flow = (m.buy_usdt_60s + m.sell_usdt_60s).max(0.0);
+        // proxy absorption signals
+        m.lane_b_flow_flip = m.buy_usdt_60s >= m.sell_usdt_60s;
+        m.lane_b_price_reclaim = m.ema > 0.0 && mid >= m.ema;
+        let depth_req = min_depth_for_symbol(cfg, &m.symbol);
+        m.lane_b_bid_depth_strong = m.depth_bid_usdt >= (depth_req * 1.25);
+        let mut score = 0_u32;
+        if m.lane_b_flow_flip {
+            score += 1;
+        }
+        if m.lane_b_price_reclaim {
+            score += 1;
+        }
+        if m.lane_b_bid_depth_strong {
+            score += 1;
+        }
+        // avoid NaN -> store 0 if flow isn't ready
+        let _ = flow;
+        m.lane_b_absorb_score = score;
+    } else {
+        m.lane_b_flow_flip = false;
+        m.lane_b_price_reclaim = false;
+        m.lane_b_bid_depth_strong = false;
+        m.lane_b_absorb_score = 0;
+    }
+
+    if !cfg.strategy.regime_adaptive_enabled {
+        let thr = cfg.strategy.min_deviation_pct * 100.0;
+        m.dynamic_threshold_pct = thr;
+        m.final_threshold_pct = thr;
+        m.final_threshold_pct_percent = thr;
+        // First blocker snapshot (aligned with strategy gate order as much as possible without runtime)
+        let mid = (m.bid + m.ask) * 0.5;
+        let above_ema = m.indicators_ready && m.ema > 0.0 && mid >= m.ema;
+        let computed_blocker = if m.ask <= 0.0 || m.bid <= 0.0 {
+            "NO_BOOKTICKER"
+        } else if !m.indicators_ready || m.ema <= 0.0 {
+            "WARMUP"
+        } else if above_ema {
+            "ABOVE_EMA"
+        } else if m.spread_pct > cfg.quality.max_spread_pct {
+            "SPREAD"
+        } else if !depth_ok {
+            "DEPTH"
+        } else if flow < cfg.quality.min_flow_usdt_60s {
+            "FLOW"
+        } else if m.vpin > vpin_limit {
+            "VPIN"
+        } else if dev_percent < thr {
+            "DEV"
+        } else if m.rsi > cfg.strategy.rsi_buy {
+            "RSI"
+        } else {
+            "PASS"
+        };
+        let blocker = if !m.primary_blocker.is_empty()
+            && !(m.primary_blocker == "NO_BOOKTICKER" && m.bid > 0.0 && m.ask > 0.0)
+        {
+            m.primary_blocker.as_str()
+        } else {
+            computed_blocker
+        };
+        m.why_not = format!(
+            "lane={} regime=OFF dev_below={:.2}% dev15m={:.2}% p85={:.2}% thr={:.2}% block={} atr={:.2}% spread={:.3}% depth{}/{} vpin={:.2}/{:.2} flow={:.0} rsi={:.1}",
+            if cfg.strategy.trend_15m_enabled && !m.trend_15m_ok && cfg.strategy.lane_b_enabled { "B" } else { "A" },
+            dev_percent,
+            dev15m_percent,
+            m.dev15m_p85,
+            thr,
+            blocker,
+            atr_pct,
+            spread_percent,
+            if depth_ok { "OK" } else { "LOW" },
+            min_depth,
+            m.vpin,
+            vpin_limit,
+            flow,
+            m.rsi
+        );
+        return;
+    }
+
+    // Regime ON:
+    // dyn = atr_multiplier * atr_pct + spread_penalty_k * (spread_pct*100)
+    // + depth_penalty_pct if depth below per-symbol minimum
+    let mut dyn_thr = cfg.strategy.atr_multiplier * atr_pct
+        + cfg.strategy.spread_penalty_k * spread_percent;
+    if !depth_ok {
+        dyn_thr += cfg.strategy.depth_penalty_pct;
+    }
+    let final_thr = dyn_thr.clamp(cfg.strategy.thr_floor_pct, cfg.strategy.thr_cap_pct);
+
+    m.dynamic_threshold_pct = dyn_thr;
+    m.final_threshold_pct = final_thr;
+    m.final_threshold_pct_percent = final_thr;
+
+    let mid = (m.bid + m.ask) * 0.5;
+    let above_ema = m.indicators_ready && m.ema > 0.0 && mid >= m.ema;
+    let computed_blocker = if m.ask <= 0.0 || m.bid <= 0.0 {
+        "NO_BOOKTICKER"
+    } else if !m.indicators_ready || m.ema <= 0.0 {
+        "WARMUP"
+    } else if above_ema {
+        "ABOVE_EMA"
+    } else if m.spread_pct > cfg.quality.max_spread_pct {
+        "SPREAD"
+    } else if !depth_ok {
+        "DEPTH"
+    } else if flow < cfg.quality.min_flow_usdt_60s {
+        "FLOW"
+    } else if m.vpin > vpin_limit {
+        "VPIN"
+    } else if dev_percent < final_thr {
+        "DEV"
+    } else if m.rsi > cfg.strategy.rsi_buy {
+        "RSI"
+    } else {
+        "PASS"
+    };
+    let blocker = if !m.primary_blocker.is_empty()
+        && !(m.primary_blocker == "NO_BOOKTICKER" && m.bid > 0.0 && m.ask > 0.0)
+    {
+        m.primary_blocker.as_str()
+    } else {
+        computed_blocker
+    };
+    m.why_not = format!(
+        "lane={} regime=ON dev_below={:.2}% dev15m={:.2}% p85={:.2}% thr={:.2}% block={} atr={:.2}% spread={:.3}% depth{}/{} vpin={:.2}/{:.2} flow={:.0} rsi={:.1}",
+        if cfg.strategy.trend_15m_enabled && !m.trend_15m_ok && cfg.strategy.lane_b_enabled { "B" } else { "A" },
+        dev_percent,
+        dev15m_percent,
+        m.dev15m_p85,
+        final_thr,
+        blocker,
+        atr_pct,
+        spread_percent,
+        if depth_ok { "OK" } else { "LOW" },
+        min_depth,
+        m.vpin,
+        vpin_limit,
+        flow,
+        m.rsi
+    );
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // تحميل .env (إن وجد) قبل أي قراءة للـENV
+    dotenvy::dotenv().ok();
+
+    tracing_subscriber::fmt()
+        // Production-grade logging:
+        // - If stdout is NOT a terminal (e.g., piped to `Tee-Object` into a file),
+        //   disable ANSI colors so log files are clean.
+        // - If it IS a terminal, keep colors for readability.
+        .with_ansi(std::io::stdout().is_terminal())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?),
+        )
+        .init();
+
+    let cfg = load_config("config.toml")?;
+
+    // Single-instance safety: pre-bind the HTTP port early and keep the listener for the whole process.
+    // This avoids Windows exe-lock confusion and port conflicts, and it cannot get "stuck" like a lock file.
+    let bind_addr = bind_addr(&cfg);
+    let listener = tokio::net::TcpListener::bind(bind_addr.clone()).await.map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to bind {} (is another aurora_spot_nexus already running?): {}",
+            bind_addr,
+            e
+        )
+    })?;
+
+    // Load Binance exchange filters (tick size / step size / min notional).
+    // This prevents "no trades" caused by silent PRICE_FILTER/LOT_SIZE rejects.
+    let rules_map: HashMap<String, SymbolRules> = match BinanceRest::new(
+        cfg.binance.rest_base.clone(),
+        String::new(),
+        String::new(),
+        cfg.bot.recv_window_ms,
+    )
+    .get_exchange_info(&cfg.bot.symbols)
+    .await
+    {
+        Ok(v) => match parse_exchange_info(&v) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("exchangeInfo parse failed: {e:#}");
+                HashMap::new()
+            }
+        },
+        Err(e) => {
+            warn!("exchangeInfo fetch failed (continuing without rules): {e:#}");
+            HashMap::new()
+        }
+    };
+    let rules = Arc::new(rules_map);
+
+    // LIVE safety lock (لا نُسقط العملية بالكامل؛ نُبقي المنصة حيّة ونُوقف التداول الحقيقي فقط)
+    // IMPORTANT: this must NOT pause DRY_RUN signal generation.
+    let mut live_allowed = true;
+    if cfg.bot.live_enabled {
+        let ok = std::env::var("AURORA_LIVE_OK").unwrap_or_default();
+        if ok != "YES" {
+            live_allowed = false;
+            warn!("LIVE trading is blocked. Set env AURORA_LIVE_OK=YES to allow live trading.");
+        }
+    }
+
+    // API keys: لا نعمل panic (لأن هذا يقتل السيرفر ويُظهر Connection Refused).
+    // إذا المفاتيح مفقودة سنُشغّل UI/Market فقط ونُعطّل التداول.
+    let api_key = std::env::var(&cfg.binance.api_key_env).ok();
+    let api_secret = std::env::var(&cfg.binance.api_secret_env).ok();
+    let api_ready = api_key.is_some() && api_secret.is_some();
+
+    let rest: Option<BinanceRest> = if api_ready {
+        Some(BinanceRest::new(
+            cfg.binance.rest_base.clone(),
+            api_key.clone().unwrap(),
+            api_secret.clone().unwrap(),
+            cfg.bot.recv_window_ms,
+        ))
+    } else {
+        None
+    };
+
+    // Prepare state
+    let mut st = AppState::default();
+    // diagnostics identity (helps detect multiple running instances / stale browser state)
+    let start_time_utc = Utc::now().to_rfc3339();
+    let pid = std::process::id();
+    st.diagnostics.start_time_utc = start_time_utc.clone();
+    st.diagnostics.http_listen_addr = bind_addr.to_string();
+    st.diagnostics.instance_id = format!("pid={} start={} addr={}", pid, start_time_utc, bind_addr);
+    // Only pause if user explicitly paused OR API keys are missing.
+    // Live env gating should be reflected in runtime.live_allowed*, not by pausing everything.
+    st.runtime.paused = cfg.bot.paused || !api_ready;
+    st.runtime.dry_run = cfg.bot.dry_run;
+    st.runtime.live_trading_enabled = cfg.bot.live_trading_enabled;
+    st.runtime.live_env_ok = std::env::var("AURORA_LIVE").unwrap_or_default() == "YES";
+    st.runtime.live_trading = if st.runtime.live_trading_enabled {
+        "ARMED".into()
+    } else {
+        "DISARMED".into()
+    };
+    st.runtime.live_allowed = false;
+    st.runtime.live_allowed_reason = "Live trading DISARMED".into();
+    st.runtime.max_trades_per_day = cfg.bot.max_trades_per_day;
+    st.runtime.min_seconds_between_entries = cfg.bot.min_seconds_between_entries;
+    st.runtime.max_open_positions = cfg.bot.max_open_positions;
+
+    // Holding-awareness runtime settings (exposed & mutable via UI)
+    st.runtime.holding_awareness_enabled = cfg.bot.holding_awareness_enabled;
+    st.runtime.holding_min_usdt_value = cfg.bot.holding_min_usdt_value;
+    st.runtime.holding_policy = match cfg.bot.holding_block_mode {
+        crate::config::HoldingBlockMode::BlockNewBuys => "block".to_string(),
+        crate::config::HoldingBlockMode::WarnOnly => "warn".to_string(),
+    };
+
+    if !api_ready {
+        st.runtime.last_decision = "CONFIG_ERROR".into();
+        st.runtime.last_reason = format!(
+            "Missing ENV: {} and/or {} (UI will run, trading disabled)",
+            cfg.binance.api_key_env, cfg.binance.api_secret_env
+        );
+    } else if !live_allowed {
+        // Informational only; do not pause DRY_RUN.
+        st.runtime.last_decision = "LIVE_BLOCKED".into();
+        st.runtime.last_reason = "Set ENV AURORA_LIVE_OK=YES to allow LIVE orders (DRY_RUN still works)".into();
+    }
+
+    for sym in &cfg.bot.symbols {
+        st.markets.insert(
+            sym.clone(),
+            MarketTop {
+                symbol: sym.clone(),
+                ..Default::default()
+            },
+        );
+    }
+
+    let app = Arc::new(RwLock::new(st));
+
+    // broadcast state to UI
+    let (btx, _) = broadcast::channel::<String>(256);
+    // Keep a cached JSON copy for `/api/state` so the UI never hangs if the main RwLock is under heavy write load.
+    let state_cache = Arc::new(RwLock::new(String::from("{}")));
+    {
+        let state_cache = state_cache.clone();
+        let mut rx = btx.subscribe();
+        tokio::spawn(async move {
+            while let Ok(msg) = rx.recv().await {
+                *state_cache.write().await = msg;
+            }
+        });
+    }
+
+    // UI events buffer
+    let events = Arc::new(RwLock::new(crate::events::EventBuffer::new(200)));
+
+    // Heartbeat task: update server time + tick ages even if markets are quiet.
+    {
+        let app = app.clone();
+        let btx = btx.clone();
+        let live_lock_enabled = cfg.bot.live_enabled;
+        let rest_for_hb = rest.clone();
+        tokio::spawn(async move {
+            let mut next_log = Utc::now().timestamp_millis();
+            loop {
+                let now = Utc::now();
+                let now_ms = now.timestamp_millis();
+                {
+                    let mut s = app.write().await;
+                    s.diagnostics.server_time_utc = now.to_rfc3339();
+                    s.diagnostics.last_market_tick_age_ms = if s.diagnostics.last_market_tick_ms > 0 {
+                        now_ms - s.diagnostics.last_market_tick_ms
+                    } else {
+                        -1
+                    };
+                    s.diagnostics.last_user_event_age_ms = if s.diagnostics.last_user_event_ms > 0 {
+                        now_ms - s.diagnostics.last_user_event_ms
+                    } else {
+                        -1
+                    };
+                    s.diagnostics.heartbeat_seq = s.diagnostics.heartbeat_seq.wrapping_add(1);
+
+                    // Live status is derived each heartbeat to be explicit in UI/API.
+                    // Note: env vars are read at runtime; users typically must restart process to change them.
+                    s.runtime.live_env_ok = std::env::var("AURORA_LIVE").unwrap_or_default() == "YES";
+                    let env_ok_lock = std::env::var("AURORA_LIVE_OK").unwrap_or_default() == "YES";
+                    s.runtime.live_trading = if s.runtime.live_trading_enabled {
+                        "ARMED".into()
+                    } else {
+                        "DISARMED".into()
+                    };
+                    let mut allowed = true;
+                    let mut reason = "OK".to_string();
+                    if s.runtime.kill_switch {
+                        allowed = false;
+                        reason = "KILL_SWITCH".into();
+                    } else if s.runtime.paused {
+                        allowed = false;
+                        reason = "PAUSED".into();
+                    } else if !s.runtime.live_trading_enabled {
+                        allowed = false;
+                        reason = "Live trading DISARMED".into();
+                    } else if s.runtime.dry_run {
+                        allowed = false;
+                        reason = "Dry Run ON".into();
+                    } else if live_lock_enabled && !env_ok_lock {
+                        allowed = false;
+                        reason = "Missing env AURORA_LIVE_OK=YES".into();
+                    } else if !s.runtime.live_env_ok {
+                        allowed = false;
+                        reason = "Missing env AURORA_LIVE=YES".into();
+                    }
+                    s.runtime.live_allowed = allowed;
+                    s.runtime.live_allowed_reason = reason;
+
+                    // Expose REST time-sync state (helps diagnose intermittent -1021).
+                    if let Some(r) = &rest_for_hb {
+                        s.diagnostics.rest_time_offset_ms = r.time_offset_ms();
+                        s.diagnostics.rest_last_time_sync_ms = r.last_time_sync_ms();
+                    }
+                }
+                push_state(&app, &btx).await;
+                // Heartbeat log every 10s (so log files keep growing and show liveness).
+                // Do not spam: only one line per 10 seconds.
+                if now_ms >= next_log {
+                    next_log = now_ms + 10_000;
+                    let snap = app.read().await.clone();
+                    tracing::info!(
+                        target: "aurora_heartbeat",
+                        instance_id = %snap.diagnostics.instance_id,
+                        server_time_utc = %snap.diagnostics.server_time_utc,
+                        market_age_ms = snap.diagnostics.last_market_tick_age_ms,
+                        user_age_ms = snap.diagnostics.last_user_event_age_ms,
+                        live_allowed = snap.runtime.live_allowed,
+                        live_reason = %snap.runtime.live_allowed_reason,
+                        dry_run = snap.runtime.dry_run,
+                        trades_today = snap.runtime.trades_today,
+                        signals_today = snap.runtime.signals_today,
+                        last_decision = %snap.runtime.last_decision
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+            }
+        });
+    }
+
+    // Blocker statistics task (1 Hz): record FIRST blocker per symbol once per second.
+    {
+        let cfg2 = cfg.clone();
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            loop {
+                let now_ms = Utc::now().timestamp_millis();
+                // clone a minimal snapshot
+                let (rt, markets) = {
+                    let s = app2.read().await;
+                    (s.runtime.clone(), s.markets.clone())
+                };
+
+                let mut blockers: HashMap<String, String> = HashMap::new();
+                for sym in &cfg2.bot.symbols {
+                    let Some(m) = markets.get(sym) else { continue; };
+                    let blocker = match crate::strategy::decide(&cfg2, &rt, m) {
+                        crate::strategy::Decision::TryBuy(_sig) => "PASS".to_string(),
+                        crate::strategy::Decision::NoTrade { reason } => blocker_key_from_reason(&reason),
+                    };
+                    blockers.insert(sym.clone(), blocker);
+                }
+
+                // single write section: update markets.primary_blocker + per_symbol_debug + rolling counts
+                {
+                    let mut s = app2.write().await;
+                    for (sym, blocker) in blockers.iter() {
+                        if let Some(mm) = s.markets.get_mut(sym) {
+                            mm.primary_blocker = blocker.clone();
+                            mm.secondary_blockers = Vec::new();
+                            // Ensure why_not string is refreshed to match primary_blocker (block=...)
+                            update_regime_fields(&cfg2, mm);
+                            // Keep per_symbol_debug aligned with the same primary blocker.
+                            let req = crate::strategy::confirm_required(&cfg2, mm).max(1);
+                            let line = if req > 1 {
+                                format!("{} {} | confirm={}/{}", sym, blocker, mm.confirm_buy_ticks, req)
+                            } else {
+                                format!("{} {}", sym, blocker)
+                            };
+                            s.per_symbol_debug.insert(sym.clone(), line);
+                        }
+                        record_blocker_symbol(&mut s.diagnostics, now_ms, sym, blocker);
+                    }
+                }
+
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    // Indicators store (will be seeded BEFORE WS starts)
+    let mut ema_map: HashMap<String, Ema> = HashMap::new();
+    let mut ema_15m_map: HashMap<String, Ema> = HashMap::new();
+    let mut rsi_map: HashMap<String, Rsi> = HashMap::new();
+    let mut atr_map: HashMap<String, WilderAtr> = HashMap::new();
+    for s in &cfg.bot.symbols {
+        ema_map.insert(s.clone(), Ema::new(cfg.strategy.ema_period));
+        ema_15m_map.insert(s.clone(), Ema::new(cfg.strategy.trend_15m_ema_period));
+        rsi_map.insert(s.clone(), Rsi::new(cfg.strategy.rsi_period));
+        atr_map.insert(s.clone(), WilderAtr::new(cfg.strategy.atr_period as usize));
+    }
+
+    // Seed indicators from REST klines (public endpoint; does not require keys).
+    // CRITICAL: avoids cold-start = 0 trades for hours.
+    {
+        let public_rest = BinanceRest::new(
+            cfg.binance.rest_base.clone(),
+            api_key.clone().unwrap_or_default(),
+            api_secret.clone().unwrap_or_default(),
+            cfg.bot.recv_window_ms,
+        );
+        let need = (cfg.strategy
+            .ema_period
+            .max(cfg.strategy.rsi_period)
+            .max(cfg.strategy.atr_period) as usize)
+            + 50;
+        // Acceptance requirement: limit >= 200 (so EMA/RSI/ATR are properly warmed immediately)
+        let limit: u16 = need.min(1000).max(200) as u16;
+        for sym in &cfg.bot.symbols {
+            match public_rest.get_klines(sym, "1m", limit).await {
+                Ok(rows) if !rows.is_empty() => {
+                    let mut last_open = 0u64;
+                    let mut last_close = 0.0;
+                    let mut last_atr = 0.0;
+                    if let Some(e) = ema_map.get_mut(sym) {
+                        for r in &rows {
+                            last_open = r.open_time_ms;
+                            last_close = r.close;
+                            e.update(r.close);
+                            if let Some(rr) = rsi_map.get_mut(sym) {
+                                rr.update(r.close);
+                            }
+                            if let Some(aa) = atr_map.get_mut(sym) {
+                                last_atr = aa.update_on_close(r.high, r.low, r.close);
+                            }
+                        }
+                    }
+                    let atr_pct = if last_close > 0.0 { (last_atr / last_close) * 100.0 } else { 0.0 };
+                    {
+                        let mut s = app.write().await;
+                        if let Some(m) = s.markets.get_mut(sym) {
+                            m.ema = ema_map.get(sym).and_then(|x| x.value).unwrap_or(0.0);
+                            m.rsi = rsi_map.get(sym).map(|x| x.value).unwrap_or(0.0);
+                            m.atr_pct = if atr_pct > 0.0 { atr_pct } else { 0.25 };
+                            m.indicators_ready = true;
+                            m.seeded_candles = rows.len() as u32;
+                            m.last_kline_close_ms = last_open;
+                        }
+                    }
+                }
+                Ok(_rows) => {
+                    // keep warmup state
+                }
+                Err(e) => {
+                    warn!("seed klines failed for {sym}: {e:#}");
+                }
+            }
+
+            // Seed 15m trend EMA (optional but recommended so TREND15M_WARMUP doesn't block for 15m).
+            if cfg.strategy.trend_15m_enabled {
+                match public_rest.get_klines(sym, "15m", limit).await {
+                    Ok(rows) if !rows.is_empty() => {
+                        let mut last_open = 0u64;
+                        let mut last_close = 0.0;
+                        let mut prev_ema: Option<f64> = None;
+                        if let Some(e15) = ema_15m_map.get_mut(sym) {
+                            for r in &rows {
+                                last_open = r.open_time_ms;
+                                last_close = r.close;
+                                prev_ema = e15.value;
+                                e15.update(r.close);
+                            }
+                        }
+                        let ema15 = ema_15m_map.get(sym).and_then(|x| x.value).unwrap_or(0.0);
+                        let slope = if let Some(p) = prev_ema {
+                            if p > 0.0 {
+                                (ema15 - p) / p * 100.0
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+                        // Seed dev15m and p85 so Lane B doesn't sit at dev15m=0.00% for up to 15 minutes after startup.
+                        let mut dev15m_samples: Vec<f64> = Vec::new();
+                        if ema15 > 0.0 {
+                            for r in &rows {
+                                let d = ((ema15 - r.close) / ema15 * 100.0).max(0.0);
+                                dev15m_samples.push(d);
+                            }
+                        }
+                        let win = cfg.strategy.lane_b_quantile_window_15m.max(8).min(200);
+                        if dev15m_samples.len() > win {
+                            dev15m_samples = dev15m_samples.split_off(dev15m_samples.len() - win);
+                        }
+                        let p85 = if cfg.strategy.lane_b_quantile_enabled {
+                            percentile_from_samples(&dev15m_samples, cfg.strategy.lane_b_quantile_p)
+                        } else {
+                            0.0
+                        };
+                        let dev15m_last = if ema15 > 0.0 {
+                            ((ema15 - last_close) / ema15 * 100.0).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let mut s = app.write().await;
+                        if let Some(m) = s.markets.get_mut(sym) {
+                            m.ema_15m = ema15;
+                            m.ema_15m_slope_pct = slope;
+                            m.last_kline_15m_close_ms = last_open;
+                            m.last_15m_close = last_close;
+                            // Trend buffer: allow close slightly below EMA by buffer pct.
+                            let buf = cfg.strategy.trend_15m_buffer_pct.max(0.0) / 100.0;
+                            m.trend_15m_ok = last_close >= ema15 * (1.0 - buf);
+                            m.dev_below_ema15m_pct = dev15m_last;
+                            m.dev15m_p85 = p85;
+                            // Persist samples so p85 continues to update smoothly.
+                            s.diagnostics._dev15m_samples.insert(sym.clone(), dev15m_samples);
+                        }
+                    }
+                    Ok(_rows) => {}
+                    Err(e) => {
+                        warn!("seed 15m klines failed for {sym}: {e:#}");
+                    }
+                }
+            }
+        }
+        push_state(&app, &btx).await;
+    }
+
+    // WS events channel
+    let (tx, mut rx) = mpsc::channel::<WsEvent>(10_000);
+
+    // Market streams task
+    {
+        let cfg2 = cfg.clone();
+        let tx2 = tx.clone();
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            // Production hardening: keep market WS alive with reconnect/backoff.
+            // Without this, any transient disconnect can lead to hours of "no trades" while UI stays up.
+            let mut backoff_ms: u64 = 500;
+            let mut first = true;
+            loop {
+                {
+                    let mut s = app2.write().await;
+                    s.diagnostics.market_ws_connected = false;
+                }
+                if first {
+                    first = false;
+                } else {
+                    let mut s = app2.write().await;
+                    s.diagnostics.market_ws_reconnects = s.diagnostics.market_ws_reconnects.wrapping_add(1);
+                }
+                match binance_ws::run_market_streams(cfg2.binance.market_ws_base.clone(), cfg2.bot.symbols.clone(), tx2.clone()).await {
+                    Ok(_) => {
+                        let mut s = app2.write().await;
+                        s.diagnostics.market_ws_connected = false;
+                        s.diagnostics.last_market_ws_error = "market ws ended (EOF)".into();
+                    }
+                    Err(e) => {
+                        let mut s = app2.write().await;
+                        s.diagnostics.market_ws_connected = false;
+                        s.diagnostics.last_market_ws_error = format!("{e:#}");
+                    }
+                }
+                // Exponential backoff with jitter, capped.
+                let cap = 15_000u64;
+                let jitter = (chrono::Utc::now().timestamp_millis().unsigned_abs() % 250) as u64;
+                let sleep_ms = (backoff_ms + jitter).min(cap);
+                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(cap);
+            }
+        });
+    }
+
+    // User stream WS API task (signature subscription) — only if API keys exist.
+    // We run it in a reconnect loop so last_user_event_age_ms stays meaningful.
+    if let (Some(rest2), Some(api_key2)) = (rest.clone(), api_key.clone()) {
+        let cfg2 = cfg.clone();
+        let tx2 = tx.clone();
+        tokio::spawn(async move {
+            loop {
+            let ts = rest2.wsapi_timestamp();
+            let payload = format!("apiKey={}&timestamp={}", api_key2, ts);
+            let sig = rest2.wsapi_signature(&payload);
+            if let Err(e) = binance_ws::run_user_stream_wsapi(
+                    cfg2.binance.ws_api_base.clone(),
+                    api_key2.clone(),
+                sig,
+                ts,
+                    tx2.clone(),
+            )
+            .await
+            {
+                warn!("user wsapi ended: {e:?}");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
+
+    // Account snapshot refresher (REST) — ensures Account isn't stuck at 0 even if WS user events don't fire.
+    if let Some(rest2) = rest.clone() {
+        let app2 = app.clone();
+        let btx2 = btx.clone();
+        let events2 = events.clone();
+        tokio::spawn(async move {
+            loop {
+                match rest2.get_account().await {
+                    Ok(v) => {
+                        let arr = v.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        let mut usdt = 0.0;
+                        let mut btc = 0.0;
+                        let mut eth = 0.0;
+                        let mut balances_free: std::collections::HashMap<String, f64> =
+                            std::collections::HashMap::new();
+                        for b in arr {
+                            let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
+                            let f: f64 = b
+                                .get("free")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("0")
+                                .parse()
+                                .unwrap_or(0.0);
+                            if !a.is_empty() {
+                                balances_free.insert(a.to_string(), f);
+                            }
+                            match a {
+                                "USDT" => usdt = f,
+                                "BTC" => btc = f,
+                                "ETH" => eth = f,
+                                _ => {}
+                            }
+                        }
+                        {
+                            let mut s = app2.write().await;
+                            s.account.usdt_free = usdt;
+                            s.account.btc_free = btc;
+                            s.account.eth_free = eth;
+                            s.account.balances_free = balances_free;
+                        }
+                        push_state(&app2, &btx2).await;
+                    }
+                    Err(e) => {
+                        let _ = crate::events::push_event(
+                            &events2,
+                            crate::events::UiEvent {
+                                ts_ms: Utc::now().timestamp_millis(),
+                                level: "WARN".into(),
+                                kind: "ACCOUNT".into(),
+                                msg: format!("account refresh failed: {e:#}"),
+                                data: None,
+                            },
+                        )
+                        .await;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            }
+        });
+    }
+
+    // Reconciliation loop (startup + every 7s):
+    // Uses REST truth (account free+locked + openOrders) to prevent exposure getting stuck forever
+    // if WS executionReport is missed or user closes positions manually.
+    if let Some(rest2) = rest.clone() {
+        let app2 = app.clone();
+        let btx2 = btx.clone();
+        let cfg2 = cfg.clone();
+        let rules2 = rules.clone();
+        tokio::spawn(async move {
+            // one-shot at startup
+            let _ = reconcile_once(&cfg2, &app2, &btx2, &rest2, &rules2).await;
+            loop {
+                let _ = reconcile_once(&cfg2, &app2, &btx2, &rest2, &rules2).await;
+                // If a manual reconcile was requested via control-plane, run it immediately (no 7s wait).
+                let do_now = {
+                    let mut s = app2.write().await;
+                    let v = s.reconcile_requested;
+                    s.reconcile_requested = false;
+                    v
+                };
+                if do_now {
+                    {
+                        let mut s = app2.write().await;
+                        push_decision_log(
+                            &mut s.diagnostics,
+                            DecisionEntry {
+                                ts_ms: Utc::now().timestamp_millis(),
+                                symbol: "*".into(),
+                                decision: "RECONCILE_NOW".into(),
+                                reason: "manual reconcile requested".into(),
+                            },
+                        );
+                    }
+                    push_state(&app2, &btx2).await;
+                    let _ = reconcile_once(&cfg2, &app2, &btx2, &rest2, &rules2).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+            }
+        });
+    }
+
+    // Adopt worker loop (every 1s): handles UI "Adopt & Manage" requests safely using REST truth.
+    if let Some(rest3) = rest.clone() {
+        let app3 = app.clone();
+        let btx3 = btx.clone();
+        let cfg3 = cfg.clone();
+        let rules3 = rules.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = adopt_once(&cfg3, &app3, &btx3, &rest3, &rules3).await;
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            }
+        });
+    }
+
+    // Manual close worker loop (every 900ms): close an existing position by request.
+    if let Some(restc) = rest.clone() {
+        let appc = app.clone();
+        let btxc = btx.clone();
+        let cfgc = cfg.clone();
+        let rulesc = rules.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = close_once(&cfgc, &appc, &btxc, &restc, &rulesc).await;
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            }
+        });
+    }
+
+    // Forget-stale worker loop (every 900ms): safely clear internal stuck positions when Binance truth says closed.
+    if let Some(restf) = rest.clone() {
+        let appf = app.clone();
+        let btxf = btx.clone();
+        let rulesf = rules.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = forget_once(&appf, &btxf, &restf, &rulesf).await;
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            }
+        });
+    }
+
+    // PANIC worker loop (every 700ms): emergency cancel/flatten for tracked symbols.
+    if let Some(restp) = rest.clone() {
+        let appp = app.clone();
+        let btxp = btx.clone();
+        let cfgp = cfg.clone();
+        let rulesp = rules.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = panic_once(&cfgp, &appp, &btxp, &restp, &rulesp).await;
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            }
+        });
+    }
+
+    // Adopted-position OCO backfill loop (every 2s):
+    // If a holding was adopted while LIVE wasn't allowed, once LIVE becomes allowed we must place TP/SL protection.
+    // This prevents adopted positions from sitting unprotected in live trading.
+    if let Some(rest4) = rest.clone() {
+        let app4 = app.clone();
+        let btx4 = btx.clone();
+        tokio::spawn(async move {
+            let throttle_ms: i64 = 60_000; // 60s between attempts per position
+            loop {
+                let now = Utc::now().timestamp_millis();
+                let snap = app4.read().await.clone();
+                let live_allowed = snap.runtime.live_allowed && !snap.runtime.dry_run;
+                if !live_allowed {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    continue;
+                }
+
+                // Collect work without holding locks during REST.
+                let mut todo: Vec<(String, f64, f64, f64, f64, String, i64)> = Vec::new();
+                for p in &snap.positions {
+                    if !p.adopted || p.oco_active {
+                        continue;
+                    }
+                    if p.stage != "ENTRY_FILLED" {
+                        continue;
+                    }
+                    if now - p.last_oco_attempt_ms < throttle_ms {
+                        continue;
+                    }
+                    todo.push((
+                        p.symbol.clone(),
+                        p.qty,
+                        p.tp_price,
+                        p.sl_stop,
+                        p.sl_limit,
+                        p.list_client_order_id.clone(),
+                        p.last_oco_attempt_ms,
+                    ));
+                }
+                drop(snap);
+
+                for (symbol, qty, tp_price, sl_stop, sl_limit, list_id, _last_ms) in todo {
+                    // Mark attempt time to avoid repeated attempts in multiple loops.
+                    {
+                        let mut s = app4.write().await;
+                        for pp in s.positions.iter_mut() {
+                            if pp.list_client_order_id == list_id {
+                                pp.last_oco_attempt_ms = now;
+                                if pp.adopted && !pp.oco_active {
+                                    pp.note = "adopted: OCO backfill pending".into();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    push_state(&app4, &btx4).await;
+
+                    let place = rest4
+                        .place_oco_sell(&symbol, qty, tp_price, sl_stop, sl_limit, &list_id)
+                        .await;
+                    match place {
+                        Ok(v) => {
+                            let oco_id = v.get("orderListId").and_then(|x| x.as_i64());
+                            {
+                                let mut s = app4.write().await;
+                                for pp in s.positions.iter_mut() {
+                                    if pp.list_client_order_id == list_id {
+                                        pp.oco_list_id = oco_id;
+                                        pp.oco_active = true;
+                                        pp.note = "adopted: OCO active".into();
+                                        break;
+                                    }
+                                }
+                                push_decision_log(
+                                    &mut s.diagnostics,
+                                    DecisionEntry {
+                                        ts_ms: Utc::now().timestamp_millis(),
+                                        symbol: symbol.clone(),
+                                        decision: "ADOPT_OCO_BACKFILL_OK".into(),
+                                        reason: format!(
+                                            "listClientOrderId={} qty={:.8} tp={:.8} sl={:.8}",
+                                            list_id, qty, tp_price, sl_stop
+                                        ),
+                                    },
+                                );
+                            }
+                            push_state(&app4, &btx4).await;
+                        }
+                        Err(e) => {
+                            {
+                                let mut s = app4.write().await;
+                                for pp in s.positions.iter_mut() {
+                                    if pp.list_client_order_id == list_id {
+                                        pp.note = format!("adopted: OCO backfill failed: {e:#}");
+                                        break;
+                                    }
+                                }
+                                push_decision_log(
+                                    &mut s.diagnostics,
+                                    DecisionEntry {
+                                        ts_ms: Utc::now().timestamp_millis(),
+                                        symbol: symbol.clone(),
+                                        decision: "ADOPT_OCO_BACKFILL_ERR".into(),
+                                        reason: format!("{e:#}"),
+                                    },
+                                );
+                            }
+                            push_state(&app4, &btx4).await;
+                        }
+                    }
+                }
+
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+    }
+
+    // Main event loop
+    {
+        let cfg = cfg.clone();
+        let app = app.clone();
+        let btx = btx.clone();
+        let rest = rest.clone();
+        let rules = rules.clone();
+        let api_ready = api_ready;
+        let events = events.clone();
+
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    WsEvent::MarketConnected => {
+                        let mut s = app.write().await;
+                        s.diagnostics.market_ws_connected = true;
+                        s.diagnostics.last_market_ws_connect_ms = Utc::now().timestamp_millis();
+                        s.diagnostics.last_market_ws_error.clear();
+                    }
+                    WsEvent::Market(v) => {
+                        if let Err(e) =
+                            handle_market(
+                                &cfg,
+                                &app,
+                                &btx,
+                                &mut ema_map,
+                                &mut rsi_map,
+                                &mut atr_map,
+                                &mut ema_15m_map,
+                                v,
+                            )
+                            .await
+                        {
+                            let _ = crate::events::push_event(
+                                &events,
+                                crate::events::UiEvent {
+                                    ts_ms: Utc::now().timestamp_millis(),
+                                    level: "WARN".into(),
+                                    kind: "MARKET".into(),
+                                    msg: format!("market handle err: {e:?}"),
+                                    data: None,
+                                },
+                            )
+                            .await;
+                            warn!("market handle err: {e:?}");
+                        }
+                        // Always run decision loop if API keys exist so UI shows reasons/signals,
+                        // even when LIVE is disallowed (DRY_RUN / LIVE locks).
+                        if api_ready {
+                            if let Some(rest) = &rest {
+                                if let Err(e) = try_trade(&cfg, &app, &btx, rest, &rules).await {
+                                    let _ = crate::events::push_event(
+                                        &events,
+                                        crate::events::UiEvent {
+                                            ts_ms: Utc::now().timestamp_millis(),
+                                            level: "WARN".into(),
+                                            kind: "TRADE".into(),
+                                            msg: format!("trade loop err: {e:?}"),
+                                            data: None,
+                                        },
+                                    )
+                                    .await;
+                                    warn!("trade loop err: {e:?}");
+                                }
+                            }
+                        }
+                    }
+                    WsEvent::User(v) => {
+                        if let Err(e) = handle_user(&cfg, &app, &btx, v).await {
+                            let _ = crate::events::push_event(
+                                &events,
+                                crate::events::UiEvent {
+                                    ts_ms: Utc::now().timestamp_millis(),
+                                    level: "WARN".into(),
+                                    kind: "USER".into(),
+                                    msg: format!("user handle err: {e:?}"),
+                                    data: None,
+                                },
+                            )
+                            .await;
+                            warn!("user handle err: {e:?}");
+                        }
+                    }
+                    WsEvent::UserHeartbeat => {
+                        let mut s = app.write().await;
+                        s.diagnostics.last_user_event_ms = Utc::now().timestamp_millis();
+                    }
+                }
+            }
+        });
+    }
+
+    // Compose routers: modern UI + APIs + WS
+    let api_router = web::router(app.clone(), btx.clone(), state_cache.clone())
+        .merge(crate::ui::router())
+        .route(
+            "/api/events",
+            axum::routing::get({
+                let events = events.clone();
+                move || {
+                    let events = events.clone();
+                    async move {
+                        let snap = events.read().await.snapshot();
+                        axum::Json(snap)
+                    }
+                }
+            }),
+        );
+
+    info!("HTTP listening on {}", bind_addr);
+    axum::serve(listener, api_router.into_make_service()).await?;
+
+    Ok(())
+}
+
+async fn push_state(app: &Arc<RwLock<AppState>>, btx: &broadcast::Sender<String>) {
+    let s = app.read().await.clone();
+    if let Ok(txt) = serde_json::to_string(&s) {
+        let _ = btx.send(txt);
+    }
+}
+
+async fn reconcile_once(
+    cfg: &crate::config::Config,
+    app: &Arc<RwLock<AppState>>,
+    btx: &broadcast::Sender<String>,
+    rest: &crate::binance_rest::BinanceRest,
+    rules: &Arc<HashMap<String, SymbolRules>>,
+) -> anyhow::Result<()> {
+    let now = Utc::now().timestamp_millis();
+
+    // 1) Fetch account once (free+locked)
+    let acc = rest.get_account().await?;
+    let balances = acc.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let mut free_map: HashMap<String, f64> = HashMap::new();
+    let mut locked_map: HashMap<String, f64> = HashMap::new();
+    for b in balances {
+        let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if a.is_empty() {
+            continue;
+        }
+        let free = parse_f64_str(&b, "free");
+        let locked = parse_f64_str(&b, "locked");
+        free_map.insert(a.clone(), free);
+        locked_map.insert(a, locked);
+    }
+
+    // 2) For each symbol: openOrders + update per-symbol truth fields
+    let symbols = cfg.bot.symbols.clone();
+    for sym in symbols.iter() {
+        let base = base_asset_from_symbol(sym);
+        let base_free = *free_map.get(&base).unwrap_or(&0.0);
+        let base_locked = *locked_map.get(&base).unwrap_or(&0.0);
+        let base_total = (base_free + base_locked).max(0.0);
+
+        let (open, open_err) = match rest.get_open_orders(sym).await {
+            Ok(v) => (v, String::new()),
+            Err(e) => {
+                warn!("reconcile openOrders failed for {sym}: {e:#}");
+                (serde_json::json!([]), format!("{e:#}"))
+            }
+        };
+        let arr = open.as_array().cloned().unwrap_or_default();
+        let open_orders_count = arr.len() as u32;
+        let mut open_sell_orders_count = 0_u32;
+        for o in &arr {
+            let side = o.get("side").and_then(|x| x.as_str()).unwrap_or("");
+            if side == "SELL" {
+                open_sell_orders_count += 1;
+            }
+        }
+
+        {
+            let mut s = app.write().await;
+            if let Some(m) = s.markets.get_mut(sym) {
+                m.base_free = base_free;
+                m.base_locked = base_locked;
+                m.base_total = base_total;
+                m.open_orders_count = open_orders_count;
+                m.open_sell_orders_count = open_sell_orders_count;
+                m.open_orders_last_error = open_err;
+            }
+        }
+
+        // 3) If we have a bot position but Binance indicates it's effectively closed -> clear it.
+        // Condition: base_total ~= 0 AND no open SELL orders.
+        let step = rules
+            .get(sym)
+            .map(|r| r.step_size)
+            .unwrap_or(1e-8);
+        if approx_zero_qty(base_total, step) && open_sell_orders_count == 0 {
+            let mut s = app.write().await;
+            let had_pos = s.positions.iter().any(|p| p.symbol == *sym);
+            if had_pos {
+                s.positions.retain(|p| p.symbol != *sym);
+                // Treat as exit fill (WS may have been missed).
+                s.runtime.exit_fills_today = s.runtime.exit_fills_today.saturating_add(1);
+                s.runtime.last_decision = format!("RECONCILE_CLOSED {}", sym);
+                s.runtime.last_reason = format!(
+                    "base_total≈0 (free={:.8} locked={:.8}) and open_sell_orders_count=0 -> cleared position",
+                    base_free, base_locked
+                );
+                let reason_txt = s.runtime.last_reason.clone();
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: now,
+                        symbol: sym.clone(),
+                        decision: "RECONCILE_CLOSED".into(),
+                        reason: reason_txt,
+                    },
+                );
+            }
+        }
+    }
+
+    // 3) Fill polling (WS fallback) for entry/exit:
+    // - If WORKING entry is FILLED -> mark ENTRY_FILLED and increment entry counters.
+    // - If CLOSING_TIME sell cid is FILLED -> remove position and increment exit counter.
+    {
+        let snapshot = app.read().await.clone();
+        let positions = snapshot.positions.clone();
+        drop(snapshot);
+
+        for p in positions {
+            if (p.stage == "WORKING" || p.stage == "ENTRY_FILLED") && !p.entry_counted {
+                if let Ok(o) = rest.get_order(&p.symbol, &p.working_client_order_id).await {
+                    let st = o.get("status").and_then(|x| x.as_str()).unwrap_or("");
+                    if st == "FILLED" {
+                        let mut s = app.write().await;
+                        let mut counted = false;
+                        for pp in s.positions.iter_mut() {
+                            if pp.list_client_order_id == p.list_client_order_id && !pp.entry_counted {
+                                pp.stage = "ENTRY_FILLED".into();
+                                pp.entry_counted = true;
+                                counted = true;
+                                push_decision_log(
+                                    &mut s.diagnostics,
+                                    DecisionEntry {
+                                        ts_ms: now,
+                                        symbol: p.symbol.clone(),
+                                        decision: "ENTRY_FILLED_REST".into(),
+                                        reason: format!("cid={} status=FILLED", p.working_client_order_id),
+                                    },
+                                );
+                                break;
+                            }
+                        }
+                        if counted {
+                            s.runtime.trades_today = s.runtime.trades_today.saturating_add(1);
+                            s.runtime.entry_fills_today = s.runtime.entry_fills_today.saturating_add(1);
+                        }
+                    }
+                }
+            } else if p.stage == "CLOSING_TIME" {
+                if let Some(cid) = p.time_exit_client_order_id.clone() {
+                    if let Ok(o) = rest.get_order(&p.symbol, &cid).await {
+                        let st = o.get("status").and_then(|x| x.as_str()).unwrap_or("");
+                        if st == "FILLED" {
+                            let mut s = app.write().await;
+                            let had = s.positions.iter().any(|pp| pp.list_client_order_id == p.list_client_order_id);
+                            if had {
+                                s.positions.retain(|pp| pp.list_client_order_id != p.list_client_order_id);
+                                s.runtime.exit_fills_today = s.runtime.exit_fills_today.saturating_add(1);
+                                push_decision_log(
+                                    &mut s.diagnostics,
+                                    DecisionEntry {
+                                        ts_ms: now,
+                                        symbol: p.symbol.clone(),
+                                        decision: "EXIT_FILLED_REST".into(),
+                                        reason: format!("cid={} status=FILLED", cid),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    push_state(app, btx).await;
+    Ok(())
+}
+
+async fn adopt_once(
+    cfg: &crate::config::Config,
+    app: &Arc<RwLock<AppState>>,
+    btx: &broadcast::Sender<String>,
+    rest: &crate::binance_rest::BinanceRest,
+    rules: &Arc<HashMap<String, SymbolRules>>,
+) -> anyhow::Result<()> {
+    // Drain queue quickly (no long awaits while holding write lock).
+    let mut reqs: Vec<crate::state::AdoptRequest> = Vec::new();
+    {
+        let mut s = app.write().await;
+        if !s.adopt_queue.is_empty() {
+            reqs.append(&mut s.adopt_queue);
+        }
+    }
+    if reqs.is_empty() {
+        return Ok(());
+    }
+
+    for req in reqs {
+        let symbol = req.symbol.clone();
+        let now = Utc::now().timestamp_millis();
+
+        // Snapshot for mid price + runtime knobs.
+        let snap = app.read().await.clone();
+        let m = match snap.markets.get(&symbol) {
+            Some(v) => v.clone(),
+            None => {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: now,
+                        symbol: symbol.clone(),
+                        decision: "ADOPT_REJECT".into(),
+                        reason: "unknown symbol (not in markets yet)".into(),
+                    },
+                );
+                continue;
+            }
+        };
+        let bid = m.bid;
+        let ask = m.ask;
+        let mid = if bid > 0.0 && ask > 0.0 {
+            (bid + ask) / 2.0
+        } else {
+            m.last_price
+        };
+        if mid <= 0.0 {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "ADOPT_REJECT".into(),
+                    reason: "no price yet".into(),
+                },
+            );
+            continue;
+        }
+
+        // Already tracked?
+        if snap.positions.iter().any(|p| p.symbol == symbol) {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "ADOPT_SKIP".into(),
+                    reason: "already tracked as position".into(),
+                },
+            );
+            continue;
+        }
+
+        // REST truth: require free holdings, and avoid adopting while locked/open orders exist.
+        let base = base_asset_from_symbol(&symbol);
+        let acc = rest.get_account().await?;
+        let balances = acc.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        let mut free_qty = 0.0;
+        let mut locked_qty = 0.0;
+        for b in balances {
+            let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
+            if a == base {
+                free_qty = parse_f64_str(&b, "free");
+                locked_qty = parse_f64_str(&b, "locked");
+                break;
+            }
+        }
+
+        let open = match rest.get_open_orders(&symbol).await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("adopt openOrders failed for {symbol}: {e:#}");
+                serde_json::json!([])
+            }
+        };
+        let arr = open.as_array().cloned().unwrap_or_default();
+        let open_orders_count = arr.len() as u32;
+        if locked_qty > 0.0 || open_orders_count > 0 {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "ADOPT_REJECT".into(),
+                    reason: format!(
+                        "refusing to adopt while locked/openOrders exist: free={free_qty:.8} locked={locked_qty:.8} openOrders={open_orders_count}"
+                    ),
+                },
+            );
+            continue;
+        }
+
+        let value_usdt = free_qty * mid;
+        let min_usdt = snap.runtime.holding_min_usdt_value.max(0.0);
+        if value_usdt < min_usdt {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "ADOPT_REJECT".into(),
+                    reason: format!("holding value ${value_usdt:.2} < min ${min_usdt:.2}"),
+                },
+            );
+            continue;
+        }
+
+        let rules = match rules.get(&symbol) {
+            Some(r) => r.clone(),
+            None => {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: now,
+                        symbol: symbol.clone(),
+                        decision: "ADOPT_REJECT".into(),
+                        reason: "missing exchange rules for symbol".into(),
+                    },
+                );
+                continue;
+            }
+        };
+
+        // Quantize qty down to rules.
+        let qty = rules.quantize_qty_down(free_qty);
+        if qty <= 0.0 {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "ADOPT_REJECT".into(),
+                    reason: format!("qty after quantize is 0 (free={free_qty:.8})"),
+                },
+            );
+            continue;
+        }
+
+        // Use current mid as reference entry_price for TP/SL sizing (best available without historical fill price).
+        let entry_price = mid;
+        let tp_price = rules.quantize_price_up(entry_price * (1.0 + cfg.strategy.tp_pct));
+        let sl_stop = rules.quantize_price_down(entry_price * (1.0 - cfg.strategy.sl_stop_pct));
+        let mut sl_limit = rules.quantize_price_down(sl_stop * (1.0 - cfg.strategy.sl_limit_extra_pct));
+        if sl_limit >= sl_stop {
+            sl_limit = rules.quantize_price_down((sl_stop - rules.tick_size).max(0.0));
+        }
+
+        let list_id = format!("aoc_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        let tp_id = format!("tp_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        let sl_id = format!("sl_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        let working_id = format!("adp_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+
+        // Insert position first (so UI reflects immediately); mark as adopted.
+        {
+            let mut s = app.write().await;
+            s.positions.push(crate::state::Position {
+                symbol: symbol.clone(),
+                side: "LONG".into(),
+                qty,
+                entry_price,
+                tp_price,
+                sl_stop,
+                sl_limit,
+                opened_at_ms: now,
+                stage: "ENTRY_FILLED".into(),
+                list_client_order_id: list_id.clone(),
+                working_client_order_id: working_id.clone(),
+                tp_client_order_id: tp_id.clone(),
+                sl_client_order_id: sl_id.clone(),
+                time_exit_client_order_id: None,
+                oco_list_id: None,
+                adopted: true,
+                oco_active: false,
+                entry_counted: true,
+                note: "adopted: pending OCO".into(),
+                last_oco_attempt_ms: 0,
+            });
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "ADOPTED".into(),
+                    reason: format!("qty={qty:.8} value≈${value_usdt:.2} ref_price={entry_price:.2}"),
+                },
+            );
+        }
+        push_state(app, btx).await;
+
+        // Place SELL-OCO only when requested AND live is allowed (and dry_run is OFF).
+        let snap2 = app.read().await.clone();
+        let live_allowed = snap2.runtime.live_allowed && !snap2.runtime.dry_run;
+        if req.place_oco && live_allowed {
+            // NOTE: Adopted holdings have no entry order to place. We only place the exit protection (TP/SL) as a SELL OCO.
+            let place = rest
+                .place_oco_sell(&symbol, qty, tp_price, sl_stop, sl_limit, &list_id)
+                .await;
+
+            match place {
+                Ok(v) => {
+                    let oco_id = v.get("orderListId").and_then(|x| x.as_i64());
+                    {
+                        let mut s = app.write().await;
+                        for p in s.positions.iter_mut() {
+                            if p.list_client_order_id == list_id {
+                                p.oco_list_id = oco_id;
+                                p.oco_active = true;
+                                p.note = "adopted: OCO active".into();
+                                break;
+                            }
+                        }
+                        push_decision_log(
+                            &mut s.diagnostics,
+                            DecisionEntry {
+                                ts_ms: Utc::now().timestamp_millis(),
+                                symbol: symbol.clone(),
+                                decision: "ADOPT_OCO_PLACED".into(),
+                                reason: format!("qty={qty:.8} tp={tp_price:.8} sl={sl_stop:.8}"),
+                            },
+                        );
+                    }
+                    push_state(app, btx).await;
+                }
+                Err(e) => {
+                    {
+                        let mut s = app.write().await;
+                        for p in s.positions.iter_mut() {
+                            if p.list_client_order_id == list_id {
+                                p.note = format!("adopted: OCO failed: {e:#}");
+                                break;
+                            }
+                        }
+                        push_decision_log(
+                            &mut s.diagnostics,
+                            DecisionEntry {
+                                ts_ms: Utc::now().timestamp_millis(),
+                                symbol: symbol.clone(),
+                                decision: "ADOPT_OCO_ERR".into(),
+                                reason: format!("{e:#}"),
+                            },
+                        );
+                    }
+                    push_state(app, btx).await;
+                }
+            }
+        } else {
+            {
+                let mut s = app.write().await;
+                for p in s.positions.iter_mut() {
+                    if p.list_client_order_id == list_id {
+                        p.note = if req.place_oco && !live_allowed {
+                            "adopted: live not allowed (no OCO placed)".into()
+                        } else {
+                            "adopted: OCO not requested".into()
+                        };
+                        break;
+                    }
+                }
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: symbol.clone(),
+                        decision: "ADOPT_OCO_SKIPPED".into(),
+                        reason: if !snap2.runtime.live_allowed {
+                            format!("live_allowed=false reason={}", snap2.runtime.live_allowed_reason)
+                        } else if snap2.runtime.dry_run {
+                            "dry_run=true".into()
+                        } else {
+                            "not requested".into()
+                        },
+                    },
+                );
+            }
+            push_state(app, btx).await;
+        }
+    }
+
+    Ok(())
+}
+
+async fn close_once(
+    _cfg: &crate::config::Config,
+    app: &Arc<RwLock<AppState>>,
+    btx: &broadcast::Sender<String>,
+    rest: &crate::binance_rest::BinanceRest,
+    rules: &Arc<HashMap<String, SymbolRules>>,
+) -> anyhow::Result<()> {
+    // Drain queue quickly (no long awaits while holding write lock).
+    let mut reqs: Vec<crate::state::CloseRequest> = Vec::new();
+    {
+        let mut s = app.write().await;
+        if !s.close_queue.is_empty() {
+            reqs.append(&mut s.close_queue);
+        }
+    }
+    if reqs.is_empty() {
+        return Ok(());
+    }
+
+    for req in reqs {
+        let symbol = req.symbol.clone();
+        let now = Utc::now().timestamp_millis();
+
+        // Snapshot runtime + current positions.
+        let snap = app.read().await.clone();
+        let live_allowed = snap.runtime.live_allowed && !snap.runtime.dry_run;
+        if !live_allowed {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "MANUAL_CLOSE_SKIPPED".into(),
+                    reason: format!(
+                        "live_allowed={} dry_run={} reason={}",
+                        snap.runtime.live_allowed, snap.runtime.dry_run, snap.runtime.live_allowed_reason
+                    ),
+                },
+            );
+            push_state(app, btx).await;
+            continue;
+        }
+
+        let Some(pos) = snap.positions.iter().find(|p| p.symbol == symbol).cloned() else {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "MANUAL_CLOSE_REJECT".into(),
+                    reason: "no position for symbol".into(),
+                },
+            );
+            push_state(app, btx).await;
+            continue;
+        };
+
+        if pos.stage.starts_with("CLOSING") {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "MANUAL_CLOSE_SKIP".into(),
+                    reason: format!("already closing: stage={}", pos.stage),
+                },
+            );
+            push_state(app, btx).await;
+            continue;
+        }
+
+        // 1) Cancel OCO list first (best-effort).
+        {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "MANUAL_CLOSE_CANCEL_REQ".into(),
+                    reason: format!("listClientOrderId={}", pos.list_client_order_id),
+                },
+            );
+        }
+        push_state(app, btx).await;
+
+        if let Err(e) = rest
+            .cancel_order_list(&symbol, &pos.list_client_order_id)
+            .await
+        {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: Utc::now().timestamp_millis(),
+                    symbol: symbol.clone(),
+                    decision: "MANUAL_CLOSE_CANCEL_ERR".into(),
+                    reason: format!("{e:#}"),
+                },
+            );
+            push_state(app, btx).await;
+        }
+
+        // 2) Confirm cancel: if SELL orders remain open -> SAFE_BLOCK (no market sell).
+        let mut cancel_confirmed = false;
+        let deadline = Utc::now().timestamp_millis() + 4_000;
+        while Utc::now().timestamp_millis() < deadline {
+            let open = match rest.get_open_orders(&symbol).await {
+                Ok(v) => v,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    continue;
+                }
+            };
+            let arr = open.as_array().cloned().unwrap_or_default();
+            let mut still_open = false;
+            for o in arr {
+                let side = o.get("side").and_then(|x| x.as_str()).unwrap_or("");
+                if side != "SELL" {
+                    continue;
+                }
+                let cid = o.get("clientOrderId").and_then(|x| x.as_str()).unwrap_or("");
+                if cid == pos.tp_client_order_id || cid == pos.sl_client_order_id {
+                    still_open = true;
+                    break;
+                }
+            }
+            if !still_open {
+                cancel_confirmed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+
+        if !cancel_confirmed {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: Utc::now().timestamp_millis(),
+                    symbol: symbol.clone(),
+                    decision: "MANUAL_CLOSE_SAFE_BLOCK".into(),
+                    reason: "sell orders still open after cancel timeout; refusing market sell".into(),
+                },
+            );
+            push_state(app, btx).await;
+            continue;
+        }
+
+        // 3) Sell FREE qty only (avoid -2010 due to locked).
+        let base = base_asset_from_symbol(&symbol);
+        let acc = rest.get_account().await?;
+        let balances = acc
+            .get("balances")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut free_qty = 0.0;
+        for b in balances {
+            let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
+            if a == base {
+                free_qty = parse_f64_str(&b, "free");
+                break;
+            }
+        }
+        let rules = rules.get(&symbol).cloned().unwrap_or_else(|| SymbolRules {
+            symbol: symbol.clone(),
+            tick_size: 0.01,
+            step_size: 1e-8,
+            min_qty: 0.0,
+            min_notional: 0.0,
+        });
+        let qty_to_sell = rules.quantize_qty_down(free_qty);
+        if qty_to_sell <= 0.0 {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: Utc::now().timestamp_millis(),
+                    symbol: symbol.clone(),
+                    decision: "MANUAL_CLOSE_SELL_SKIPPED".into(),
+                    reason: format!("free qty after quantize is 0 (free={free_qty:.8})"),
+                },
+            );
+            push_state(app, btx).await;
+            continue;
+        }
+
+        let cid = format!("cls_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: Utc::now().timestamp_millis(),
+                    symbol: symbol.clone(),
+                    decision: "MANUAL_CLOSE_SELL_REQ".into(),
+                    reason: format!("MARKET SELL qty={qty_to_sell:.8} cid={cid}"),
+                },
+            );
+        }
+        push_state(app, btx).await;
+
+        let sell_res = rest.place_market_sell(&symbol, qty_to_sell, &cid).await;
+        match sell_res {
+            Ok(_v) => {
+                // Mark closing and reuse existing reconcile logic (CLOSING_TIME + time_exit_client_order_id).
+                {
+                    let mut s = app.write().await;
+                    for p in s.positions.iter_mut() {
+                        if p.symbol == symbol {
+                            p.stage = "CLOSING_TIME".into();
+                            p.time_exit_client_order_id = Some(cid.clone());
+                            p.note = "manual close: market sell requested".into();
+                            break;
+                        }
+                    }
+                }
+                push_state(app, btx).await;
+            }
+            Err(e) => {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: symbol.clone(),
+                        decision: "MANUAL_CLOSE_SELL_ERR".into(),
+                        reason: format!("{e:#}"),
+                    },
+                );
+                push_state(app, btx).await;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn forget_once(
+    app: &Arc<RwLock<AppState>>,
+    btx: &broadcast::Sender<String>,
+    rest: &crate::binance_rest::BinanceRest,
+    rules: &Arc<HashMap<String, SymbolRules>>,
+) -> anyhow::Result<()> {
+    // Drain queue quickly (no long awaits while holding write lock).
+    let mut reqs: Vec<crate::state::ForgetRequest> = Vec::new();
+    {
+        let mut s = app.write().await;
+        if !s.forget_queue.is_empty() {
+            reqs.append(&mut s.forget_queue);
+        }
+    }
+    if reqs.is_empty() {
+        return Ok(());
+    }
+
+    for req in reqs {
+        let symbol = req.symbol.clone();
+        let now = Utc::now().timestamp_millis();
+
+        // Binance truth: open orders + balances.
+        let open = rest.get_open_orders(&symbol).await.unwrap_or_else(|_| serde_json::json!([]));
+        let arr = open.as_array().cloned().unwrap_or_default();
+        let mut open_sell = 0_u32;
+        for o in &arr {
+            if o.get("side").and_then(|x| x.as_str()).unwrap_or("") == "SELL" {
+                open_sell += 1;
+            }
+        }
+
+        let base = base_asset_from_symbol(&symbol);
+        let acc = rest.get_account().await?;
+        let balances = acc
+            .get("balances")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut base_free = 0.0;
+        let mut base_locked = 0.0;
+        for b in balances {
+            let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
+            if a == base {
+                base_free = parse_f64_str(&b, "free");
+                base_locked = parse_f64_str(&b, "locked");
+                break;
+            }
+        }
+        let base_total = (base_free + base_locked).max(0.0);
+
+        // Dust-aware: if quantized total is 0 and no SELL orders, we can safely forget.
+        let rules = rules.get(&symbol).cloned().unwrap_or_else(|| SymbolRules {
+            symbol: symbol.clone(),
+            tick_size: 0.01,
+            step_size: 1e-8,
+            min_qty: 0.0,
+            min_notional: 0.0,
+        });
+        let total_q = rules.quantize_qty_down(base_total);
+        let ok_to_forget = (open_sell == 0) && (total_q <= 0.0);
+
+        if !ok_to_forget {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "FORGET_STALE_REFUSE".into(),
+                    reason: format!(
+                        "refuse: open_sell_orders={} base_total={:.8} (q={:.8})",
+                        open_sell, base_total, total_q
+                    ),
+                },
+            );
+            push_state(app, btx).await;
+            continue;
+        }
+
+        {
+            let mut s = app.write().await;
+            let before = s.positions.len();
+            s.positions.retain(|p| p.symbol != symbol);
+            let after = s.positions.len();
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "FORGET_STALE_OK".into(),
+                    reason: format!(
+                        "removed internal position (before={} after={})",
+                        before, after
+                    ),
+                },
+            );
+        }
+        push_state(app, btx).await;
+    }
+
+    Ok(())
+}
+
+async fn panic_once(
+    cfg: &crate::config::Config,
+    app: &Arc<RwLock<AppState>>,
+    btx: &broadcast::Sender<String>,
+    rest: &crate::binance_rest::BinanceRest,
+    rules: &Arc<HashMap<String, SymbolRules>>,
+) -> anyhow::Result<()> {
+    // Drain queue quickly (no long awaits while holding write lock).
+    let mut reqs: Vec<crate::state::PanicRequest> = Vec::new();
+    {
+        let mut s = app.write().await;
+        if !s.panic_queue.is_empty() {
+            reqs.append(&mut s.panic_queue);
+        }
+        // Always keep trading paused during panic runs.
+        s.runtime.paused = true;
+    }
+    if reqs.is_empty() {
+        return Ok(());
+    }
+
+    for req in reqs {
+        let now = Utc::now().timestamp_millis();
+        let mode = req.mode.clone();
+        let include_manual = req.include_manual;
+
+        // PANIC design (professional):
+        // - "cancel" must work even when PAUSED or DRY_RUN, because that's the whole point of a safety button.
+        // - "flatten" (market sells) is riskier, so it requires explicit LIVE gates + DryRun OFF.
+        let snap = app.read().await.clone();
+        let env_live = std::env::var("AURORA_LIVE").unwrap_or_default() == "YES";
+        let env_live_ok = std::env::var("AURORA_LIVE_OK").unwrap_or_default() == "YES";
+        let flatten_allowed = snap.runtime.live_trading_enabled
+            && !snap.runtime.dry_run
+            && env_live
+            && (!cfg.bot.live_enabled || env_live_ok)
+            && !snap.runtime.kill_switch;
+        if mode == "flatten" && !flatten_allowed {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: "*".into(),
+                    decision: "PANIC_SKIPPED".into(),
+                    reason: format!(
+                        "mode=flatten refused: armed={} dry_run={} env_live={} env_live_ok={} live_lock={} kill={} paused={}",
+                        snap.runtime.live_trading_enabled,
+                        snap.runtime.dry_run,
+                        env_live,
+                        env_live_ok,
+                        cfg.bot.live_enabled,
+                        snap.runtime.kill_switch,
+                        snap.runtime.paused
+                    ),
+                },
+            );
+            push_state(app, btx).await;
+            continue;
+        }
+
+        {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: "*".into(),
+                    decision: "PANIC_REQ".into(),
+                    reason: format!("mode={mode} include_manual={include_manual}"),
+                },
+            );
+        }
+        push_state(app, btx).await;
+
+        // 1) Cancel all open orders for tracked symbols (including TP/SL or stray orders).
+        for sym in &cfg.bot.symbols {
+            let open = match rest.get_open_orders(sym).await {
+                Ok(v) => v,
+                Err(e) => {
+                    let mut s = app.write().await;
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            symbol: sym.clone(),
+                            decision: "PANIC_OPENORD_ERR".into(),
+                            reason: format!("{e:#}"),
+                        },
+                    );
+                    push_state(app, btx).await;
+                    continue;
+                }
+            };
+            let arr = open.as_array().cloned().unwrap_or_default();
+            for o in arr {
+                let oid = o.get("orderId").and_then(|x| x.as_i64()).unwrap_or(0);
+                let cid = o.get("clientOrderId").and_then(|x| x.as_str()).unwrap_or("");
+                let side = o.get("side").and_then(|x| x.as_str()).unwrap_or("");
+                let typ = o.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if oid <= 0 {
+                    continue;
+                }
+                let cancel_res = rest.cancel_order_by_id(sym, oid).await;
+                match cancel_res {
+                    Ok(_v) => {
+                        let mut s = app.write().await;
+                        push_decision_log(
+                            &mut s.diagnostics,
+                            DecisionEntry {
+                                ts_ms: Utc::now().timestamp_millis(),
+                                symbol: sym.clone(),
+                                decision: "PANIC_CANCEL_OK".into(),
+                                reason: format!("orderId={oid} side={side} type={typ} cid={cid}"),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        let mut s = app.write().await;
+                        push_decision_log(
+                            &mut s.diagnostics,
+                            DecisionEntry {
+                                ts_ms: Utc::now().timestamp_millis(),
+                                symbol: sym.clone(),
+                                decision: "PANIC_CANCEL_ERR".into(),
+                                reason: format!("orderId={oid} cid={cid} err={e:#}"),
+                            },
+                        );
+                    }
+                }
+                push_state(app, btx).await;
+            }
+        }
+
+        // 2) Cancel known OCO lists from internal positions (best-effort).
+        let positions = app.read().await.positions.clone();
+        for p in &positions {
+            if p.list_client_order_id.is_empty() {
+                continue;
+            }
+            match rest
+                .cancel_order_list(&p.symbol, &p.list_client_order_id)
+                .await
+            {
+                Ok(_v) => {
+                    let mut s = app.write().await;
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            symbol: p.symbol.clone(),
+                            decision: "PANIC_CANCEL_OCO_OK".into(),
+                            reason: format!("listClientOrderId={}", p.list_client_order_id),
+                        },
+                    );
+                }
+                Err(e) => {
+                    let mut s = app.write().await;
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            symbol: p.symbol.clone(),
+                            decision: "PANIC_CANCEL_OCO_ERR".into(),
+                            reason: format!("listClientOrderId={} err={e:#}", p.list_client_order_id),
+                        },
+                    );
+                }
+            }
+            push_state(app, btx).await;
+        }
+
+        // 3) Flatten: MARKET sell free balances for tracked symbols.
+        if mode == "flatten" {
+            let acc = rest.get_account().await?;
+            let balances = acc
+                .get("balances")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            // Build a quick map asset->free
+            let mut free_map: HashMap<String, f64> = HashMap::new();
+            for b in balances {
+                let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if a.is_empty() {
+                    continue;
+                }
+                free_map.insert(a, parse_f64_str(&b, "free"));
+            }
+
+            for sym in &cfg.bot.symbols {
+                let base = base_asset_from_symbol(sym);
+                let free_qty = *free_map.get(&base).unwrap_or(&0.0);
+                if free_qty <= 0.0 {
+                    continue;
+                }
+
+                // If include_manual=false, only sell when we actually have an internal position for this symbol.
+                if !include_manual && !positions.iter().any(|p| p.symbol == *sym) {
+                    continue;
+                }
+
+                let rules = rules.get(sym).cloned().unwrap_or_else(|| SymbolRules {
+                    symbol: sym.clone(),
+                    tick_size: 0.01,
+                    step_size: 1e-8,
+                    min_qty: 0.0,
+                    min_notional: 0.0,
+                });
+                let qty_to_sell = rules.quantize_qty_down(free_qty);
+                if qty_to_sell <= 0.0 {
+                    continue;
+                }
+                let cid = format!("pnc_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+
+                {
+                    let mut s = app.write().await;
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            symbol: sym.clone(),
+                            decision: "PANIC_SELL_REQ".into(),
+                            reason: format!("MARKET SELL qty={qty_to_sell:.8} cid={cid} (free={free_qty:.8})"),
+                        },
+                    );
+                }
+                push_state(app, btx).await;
+
+                match rest.place_market_sell(sym, qty_to_sell, &cid).await {
+                    Ok(_v) => {
+                        let mut s = app.write().await;
+                        push_decision_log(
+                            &mut s.diagnostics,
+                            DecisionEntry {
+                                ts_ms: Utc::now().timestamp_millis(),
+                                symbol: sym.clone(),
+                                decision: "PANIC_SELL_OK".into(),
+                                reason: format!("cid={cid} qty={qty_to_sell:.8}"),
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        let mut s = app.write().await;
+                        push_decision_log(
+                            &mut s.diagnostics,
+                            DecisionEntry {
+                                ts_ms: Utc::now().timestamp_millis(),
+                                symbol: sym.clone(),
+                                decision: "PANIC_SELL_ERR".into(),
+                                reason: format!("cid={cid} err={e:#}"),
+                            },
+                        );
+                    }
+                }
+                push_state(app, btx).await;
+            }
+        }
+
+        {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: Utc::now().timestamp_millis(),
+                    symbol: "*".into(),
+                    decision: "PANIC_DONE".into(),
+                    reason: "panic run completed (trading remains paused; resume manually if desired)".into(),
+                },
+            );
+        }
+        push_state(app, btx).await;
+    }
+
+    Ok(())
+}
+
+fn blocker_key_from_reason(reason: &str) -> String {
+    // Reason strings are produced by strategy::decide() and are stable prefixes.
+    let r = reason.trim();
+    if r.starts_with("ABOVE_EMA") {
+        "ABOVE_EMA".into()
+    } else if r.starts_with("TREND15M_BLOCK") {
+        "TREND15M_BLOCK".into()
+    } else if r.starts_with("TREND15M_SLOPE") {
+        "TREND15M_SLOPE".into()
+    } else if r.starts_with("RSI") {
+        "RSI".into()
+    } else if r.starts_with("DEV") {
+        "DEV_LT_THR".into()
+    } else if r.starts_with("SPREAD") {
+        "SPREAD".into()
+    } else if r.starts_with("DEPTH_") || r.starts_with("DEPTH") {
+        "DEPTH".into()
+    } else if r.starts_with("VPIN") {
+        "VPIN".into()
+    } else if r.starts_with("FLOW") {
+        "FLOW".into()
+    } else if r.starts_with("WARMUP") {
+        "WARMUP".into()
+    } else if r.starts_with("TREND15M_WARMUP") {
+        "TREND15M_WARMUP".into()
+    } else if r.starts_with("NO_BOOKTICKER") {
+        "NO_BOOKTICKER".into()
+    } else {
+        // fallback: take first token as category
+        r.split_whitespace().next().unwrap_or("OTHER").to_string()
+    }
+}
+
+fn record_blocker_symbol(
+    diag: &mut crate::state::Diagnostics,
+    ts_ms: i64,
+    symbol: &str,
+    blocker_key: &str,
+) {
+    let min = ts_ms / 60_000;
+    let key = blocker_key.to_string();
+
+    let by_sym = diag._blocker_buckets_by_minute_symbol.entry(min).or_default();
+    let hm = by_sym.entry(symbol.to_string()).or_default();
+    *hm.entry(key.clone()).or_insert(0) += 1;
+
+    // prune to last 60 minutes
+    let cutoff = min - 60;
+    diag._blocker_buckets_by_minute_symbol.retain(|k, _| *k >= cutoff);
+
+    // recompute per-symbol + global view
+    let mut by_symbol: HashMap<String, HashMap<String, u32>> = HashMap::new();
+    let mut global: HashMap<String, u32> = HashMap::new();
+    for (_m, m1) in diag._blocker_buckets_by_minute_symbol.iter() {
+        for (sym, m2) in m1 {
+            let entry = by_symbol.entry(sym.clone()).or_default();
+            for (k, v) in m2 {
+                *entry.entry(k.clone()).or_insert(0) += *v;
+                *global.entry(k.clone()).or_insert(0) += *v;
+            }
+        }
+    }
+    diag.blocker_counts_60m_by_symbol = by_symbol;
+    diag.blocker_counts_60m = global;
+}
+
+async fn handle_market(
+    _cfg: &crate::config::Config,
+    app: &Arc<RwLock<AppState>>,
+    btx: &broadcast::Sender<String>,
+    ema_map: &mut HashMap<String, Ema>,
+    rsi_map: &mut HashMap<String, Rsi>,
+    atr_map: &mut HashMap<String, WilderAtr>,
+    ema_15m_map: &mut HashMap<String, Ema>,
+    v: serde_json::Value,
+) -> anyhow::Result<()> {
+    // combined: {stream, data}
+    // Take an owned copy of `stream` first so we can freely move `v` afterward.
+    let stream: String = v
+        .get("stream")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let data = v.get("data").cloned().unwrap_or(v);
+
+    // Some streams (e.g. bookTicker, depth20) don't include `e` or even `s`.
+    // Use `stream` as a fallback discriminator.
+    let mut et = data.get("e").and_then(|x| x.as_str()).unwrap_or("");
+    if et.is_empty() {
+        if stream.ends_with("@bookTicker") {
+            et = "bookTicker";
+        } else if stream.contains("@depth") {
+            // could be depthUpdate (diff) OR depth20 snapshot
+            et = "depth";
+        }
+    }
+
+    match et {
+        "bookTicker" => {
+            let sym = data["s"].as_str().unwrap_or("").to_string();
+            let bid: f64 = data["b"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+            let ask: f64 = data["a"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+            let bid_qty: f64 = data["B"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+            let ask_qty: f64 = data["A"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+
+            let mid = if bid > 0.0 && ask > 0.0 { (bid + ask) / 2.0 } else { 0.0 };
+            let spread_pct = if mid > 0.0 { (ask - bid) / mid } else { 0.0 };
+
+            let now_ms = Utc::now().timestamp_millis();
+            let mut s = app.write().await;
+            s.diagnostics.last_market_tick_ms = now_ms;
+            if let Some(m) = s.markets.get_mut(&sym) {
+                m.bid = bid;
+                m.ask = ask;
+                m.bid_qty = bid_qty;
+                m.ask_qty = ask_qty;
+                m.spread_pct = spread_pct;
+                m.last_price = mid;
+                if m.ema > 0.0 {
+                    m.deviation_pct = (m.ema - mid) / m.ema;
+                }
+                m.deviation_pct_fraction = m.deviation_pct;
+                if m.ema > 0.0 && mid > 0.0 && mid < m.ema {
+                    m.dev_below_ema_pct = ((m.ema - mid) / m.ema) * 100.0;
+                } else {
+                    m.dev_below_ema_pct = 0.0;
+                }
+                update_regime_fields(_cfg, m);
+            }
+        }
+        "kline" => {
+            let sym = data["s"].as_str().unwrap_or("").to_string();
+            let k = &data["k"];
+            let interval = k.get("i").and_then(|x| x.as_str()).unwrap_or("1m");
+            let close: f64 = k["c"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+            let is_closed = k.get("x").and_then(|x| x.as_bool()).unwrap_or(false);
+            let high: f64 = k["h"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+            let low: f64 = k["l"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+
+            // 15m trend EMA (only on closed candles)
+            if interval == "15m" {
+                if is_closed {
+                    if let Some(e15) = ema_15m_map.get_mut(&sym) {
+                        let prev = e15.value;
+                        let ema15 = e15.update(close);
+                        let slope = if let Some(p) = prev {
+                            if p > 0.0 {
+                                (ema15 - p) / p * 100.0
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+                        let mut s = app.write().await;
+                        // dev below EMA15m (%), stored + sampled for percentile gating
+                        let dev15m = if ema15 > 0.0 {
+                            ((ema15 - close) / ema15 * 100.0).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let p85 = {
+                            let win = _cfg.strategy.lane_b_quantile_window_15m.max(8).min(200);
+                            let samples = s
+                                .diagnostics
+                                ._dev15m_samples
+                                .entry(sym.clone())
+                                .or_default();
+                            samples.push(dev15m);
+                            while samples.len() > win {
+                                samples.remove(0);
+                            }
+                            let min_n = _cfg.strategy.lane_b_quantile_min_samples.max(4).min(win);
+                            if _cfg.strategy.lane_b_quantile_enabled && samples.len() >= min_n {
+                                percentile_from_samples(samples, _cfg.strategy.lane_b_quantile_p)
+                            } else {
+                                0.0
+                            }
+                        };
+
+                        if let Some(m) = s.markets.get_mut(&sym) {
+                            m.ema_15m = ema15;
+                            m.ema_15m_slope_pct = slope;
+                            m.last_kline_15m_close_ms =
+                                k.get("t").and_then(|x| x.as_u64()).unwrap_or(m.last_kline_15m_close_ms);
+                            m.last_15m_close = close;
+                            let buf = _cfg.strategy.trend_15m_buffer_pct.max(0.0) / 100.0;
+                            m.trend_15m_ok = close >= ema15 * (1.0 - buf);
+                            m.dev_below_ema15m_pct = dev15m;
+                            m.dev15m_p85 = p85;
+
+                            update_regime_fields(_cfg, m);
+                        }
+                    }
+                }
+                push_state(app, btx).await;
+                return Ok(());
+            }
+
+            if let Some(e) = ema_map.get_mut(&sym) {
+                // IMPORTANT: only update indicators on candle close.
+                // Binance sends many interim kline updates; updating EMA/RSI on every tick makes
+                // the indicators "too fast" and can prevent any trades for long periods.
+                let (ema, rsi) = if is_closed {
+                let ema = e.update(close);
+                let rsi = rsi_map.get_mut(&sym).unwrap().update(close);
+                    (Some(ema), Some(rsi))
+                } else {
+                    (None, None)
+                };
+
+                let mut s = app.write().await;
+                if let Some(m) = s.markets.get_mut(&sym) {
+                    // Wilder ATR update on candle close
+                    if is_closed {
+                        if let Some(a) = atr_map.get_mut(&sym) {
+                            let atr = a.update_on_close(high, low, close);
+                            if close > 0.0 {
+                                m.atr_pct = (atr / close) * 100.0;
+                            }
+                        }
+                    }
+                    if let Some(v) = ema {
+                        m.ema = v;
+                    }
+                    if let Some(v) = rsi {
+                        m.rsi = v;
+                    }
+                    // Do NOT overwrite last_price with candle close; trading uses live mid from bookTicker.
+                    if m.ema > 0.0 {
+                        m.deviation_pct = (m.ema - close) / m.ema;
+                    }
+                    m.deviation_pct_fraction = m.deviation_pct;
+                    if is_closed {
+                        m.last_kline_close_ms = k.get("t").and_then(|x| x.as_u64()).unwrap_or(m.last_kline_close_ms);
+                    }
+                    update_regime_fields(_cfg, m);
+                }
+            }
+        }
+        "depthUpdate" | "depth" => {
+            // Two supported shapes:
+            // 1) diff depthUpdate: { e:"depthUpdate", s:"BTCUSDT", b:[[p,q],...], a:[[p,q],...] }
+            // 2) depth20 snapshot: { lastUpdateId:..., bids:[[p,q],...], asks:[[p,q],...] } with symbol in `stream`
+
+            // symbol: prefer data.s else parse from `stream` prefix (e.g. btcusdt@depth20@100ms)
+            let sym = if let Some(s) = data.get("s").and_then(|x| x.as_str()) {
+                s.to_string()
+            } else if !stream.is_empty() {
+                stream
+                    .split('@')
+                    .next()
+                    .unwrap_or("")
+                    .to_uppercase()
+            } else {
+                String::new()
+            };
+
+            let bids = data
+                .get("b")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .or_else(|| data.get("bids").and_then(|x| x.as_array()).cloned())
+                .unwrap_or_default();
+            let asks = data
+                .get("a")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .or_else(|| data.get("asks").and_then(|x| x.as_array()).cloned())
+                .unwrap_or_default();
+
+            let mut bid_usdt = 0.0;
+            let mut ask_usdt = 0.0;
+
+            for lvl in bids.iter().take(_cfg.quality.depth_levels as usize) {
+                let p: f64 = lvl[0].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+                let q: f64 = lvl[1].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+                bid_usdt += p * q;
+            }
+            for lvl in asks.iter().take(_cfg.quality.depth_levels as usize) {
+                let p: f64 = lvl[0].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+                let q: f64 = lvl[1].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+                ask_usdt += p * q;
+            }
+
+            let imbalance = if bid_usdt + ask_usdt > 0.0 {
+                (bid_usdt - ask_usdt) / (bid_usdt + ask_usdt)
+            } else {
+                0.0
+            };
+
+            let mut s = app.write().await;
+            if !sym.is_empty() {
+            if let Some(m) = s.markets.get_mut(&sym) {
+                m.depth_bid_usdt = bid_usdt;
+                m.depth_ask_usdt = ask_usdt;
+                m.imbalance = imbalance;
+                    m.deviation_pct_fraction = m.deviation_pct;
+                    update_regime_fields(_cfg, m);
+                }
+            }
+        }
+        /* "depthUpdate_unused31" => {
+            // ...
+        }
+        "depthUpdate_unused32" => {
+            // ...
+        }
+        "depthUpdate_unused33" => {
+            // ...
+        }
+        "depthUpdate_unused34" => {
+            // ...
+        }
+        "depthUpdate_unused35" => {
+            // ...
+        }
+        "depthUpdate_unused36" => {
+            // ...
+        }
+        "depthUpdate_unused37" => {
+            // ...
+        }
+        "depthUpdate_unused38" => {
+            // ...
+        }
+        "depthUpdate_unused39" => {
+            // ...
+        }
+        "depthUpdate_unused40" => {
+            // ...
+        }
+        "depthUpdate_unused41" => {
+            // ...
+        }
+        "depthUpdate_unused42" => {
+            // ...
+        }
+        "depthUpdate_unused43" => {
+            // ...
+        }
+        "depthUpdate_unused44" => {
+            // ...
+        }
+        "depthUpdate_unused45" => {
+            // ...
+        }
+        "depthUpdate_unused46" => {
+            // ...
+        }
+        "depthUpdate_unused47" => {
+            // ...
+        }
+        "depthUpdate_unused48" => {
+            // ...
+        }
+        "depthUpdate_unused49" => {
+            // ...
+        }
+        "depthUpdate_unused50" => {
+            // ...
+        }
+        "depthUpdate_unused51" => {
+            // ...
+        }
+        "depthUpdate_unused52" => {
+            // ...
+        }
+        "depthUpdate_unused53" => {
+            // ...
+        }
+        "depthUpdate_unused54" => {
+            // ...
+        }
+        "depthUpdate_unused55" => {
+            // ...
+        }
+        "depthUpdate_unused56" => {
+            // ...
+        }
+        "depthUpdate_unused57" => {
+            // ...
+        }
+        "depthUpdate_unused58" => {
+            // ...
+        }
+        "depthUpdate_unused59" => {
+            // ...
+        }
+        "depthUpdate_unused60" => {
+            // ...
+        }
+        "depthUpdate_unused61" => {
+            // ...
+        }
+        "depthUpdate_unused62" => {
+            // ...
+        }
+        "depthUpdate_unused63" => {
+            // ...
+        }
+        "depthUpdate_unused64" => {
+            // ...
+        }
+        "depthUpdate_unused65" => {
+            // ...
+        }
+        "depthUpdate_unused66" => {
+            // ...
+        }
+        "depthUpdate_unused67" => {
+            // ...
+        }
+        "depthUpdate_unused68" => {
+            // ...
+        }
+        "depthUpdate_unused69" => {
+            // ...
+        }
+        "depthUpdate_unused70" => {
+            // ...
+        }
+        "depthUpdate_unused71" => {
+            // ...
+        }
+        "depthUpdate_unused72" => {
+            // ...
+        }
+        "depthUpdate_unused73" => {
+            // ...
+        }
+        "depthUpdate_unused74" => {
+            // ...
+        }
+        "depthUpdate_unused75" => {
+            // ...
+        }
+        "depthUpdate_unused76" => {
+            // ...
+        }
+        "depthUpdate_unused77" => {
+            // ...
+        }
+        "depthUpdate_unused78" => {
+            // ...
+        }
+        "depthUpdate_unused79" => {
+            // ...
+        }
+        "depthUpdate_unused80" => {
+            // ...
+        }
+        "depthUpdate_unused81" => {
+            // ...
+        }
+        "depthUpdate_unused82" => {
+            // ...
+        }
+        "depthUpdate_unused83" => {
+            // ...
+        }
+        "depthUpdate_unused84" => {
+            // ...
+        }
+        "depthUpdate_unused85" => {
+            // ...
+        }
+        "depthUpdate_unused86" => {
+            // ...
+        }
+        "depthUpdate_unused87" => {
+            // ...
+        }
+        "depthUpdate_unused88" => {
+            // ...
+        }
+        "depthUpdate_unused89" => {
+            // ...
+        }
+        "depthUpdate_unused90" => {
+            // ...
+        }
+        "depthUpdate_unused91" => {
+            // ...
+        }
+        "depthUpdate_unused92" => {
+            // ...
+        }
+        "depthUpdate_unused93" => {
+            // ...
+        }
+        "depthUpdate_unused94" => {
+            // ...
+        }
+        "depthUpdate_unused95" => {
+            // ...
+        }
+        "depthUpdate_unused96" => {
+            // ...
+        }
+        "depthUpdate_unused97" => {
+            // ...
+        }
+        "depthUpdate_unused98" => {
+            // ...
+        }
+        "depthUpdate_unused99" => {
+            // ...
+        }
+        "depthUpdate_unused100" => {
+            // ...
+        }
+        "depthUpdate_unused101" => {
+            // ...
+        }
+        "depthUpdate_unused102" => {
+            // ...
+        }
+        "depthUpdate_unused103" => {
+            // ...
+        }
+        "depthUpdate_unused104" => {
+            // ...
+        }
+        "depthUpdate_unused105" => {
+            // ...
+        }
+        "depthUpdate_unused106" => {
+            // ...
+        }
+        "depthUpdate_unused107" => {
+            // ...
+        }
+        "depthUpdate_unused108" => {
+            // ...
+        }
+        "depthUpdate_unused109" => {
+            // ...
+        }
+        "depthUpdate_unused110" => {
+            // ...
+        }
+        "depthUpdate_unused111" => {
+            // ...
+        }
+        "depthUpdate_unused112" => {
+            // ...
+        }
+        "depthUpdate_unused113" => {
+            // ...
+        }
+        "depthUpdate_unused114" => {
+            // ...
+        }
+        "depthUpdate_unused115" => {
+            // ...
+        }
+        "depthUpdate_unused116" => {
+            // ...
+        }
+        "depthUpdate_unused117" => {
+            // ...
+        }
+        "depthUpdate_unused118" => {
+            // ...
+        }
+        "depthUpdate_unused119" => {
+            // ...
+        }
+        "depthUpdate_unused120" => {
+            // ...
+        }
+        "depthUpdate_unused121" => {
+            // ...
+        }
+        "depthUpdate_unused122" => {
+            // ...
+        }
+        "depthUpdate_unused123" => {
+            // ...
+        }
+        "depthUpdate_unused124" => {
+            // ...
+        }
+        "depthUpdate_unused125" => {
+            // ...
+        }
+        "depthUpdate_unused126" => {
+            // ...
+        }
+        "depthUpdate_unused127" => {
+            // ...
+        }
+        "depthUpdate_unused128" => {
+            // ...
+        }
+        "depthUpdate_unused129" => {
+            // ...
+        }
+        "depthUpdate_unused130" => {
+            // ...
+        }
+        "depthUpdate_unused131" => {
+            // ...
+        }
+        "depthUpdate_unused132" => {
+            // ...
+        }
+        "depthUpdate_unused133" => {
+            // ...
+        }
+        "depthUpdate_unused134" => {
+            // ...
+        }
+        "depthUpdate_unused135" => {
+            // ...
+        }
+        "depthUpdate_unused136" => {
+            // ...
+        }
+        "depthUpdate_unused137" => {
+            // ...
+        }
+        "depthUpdate_unused138" => {
+            // ...
+        }
+        "depthUpdate_unused139" => {
+            // ...
+        }
+        "depthUpdate_unused140" => {
+            // ...
+        }
+        "depthUpdate_unused141" => {
+            // ...
+        }
+        "depthUpdate_unused142" => {
+            // ...
+        }
+        "depthUpdate_unused143" => {
+            // ...
+        }
+        "depthUpdate_unused144" => {
+            // ...
+        }
+        "depthUpdate_unused145" => {
+            // ...
+        }
+        "depthUpdate_unused146" => {
+            // ...
+        }
+        "depthUpdate_unused147" => {
+            // ...
+        }
+        "depthUpdate_unused148" => {
+            // ...
+        }
+        "depthUpdate_unused149" => {
+            // ...
+        }
+        "depthUpdate_unused150" => {
+            // ...
+        }
+        "depthUpdate_unused151" => {
+            // ...
+        }
+        "depthUpdate_unused152" => {
+            // ...
+        }
+        "depthUpdate_unused153" => {
+            // ...
+        }
+        "depthUpdate_unused154" => {
+            // ...
+        }
+        "depthUpdate_unused155" => {
+            // ...
+        }
+        "depthUpdate_unused156" => {
+            // ...
+        }
+        "depthUpdate_unused157" => {
+            // ...
+        }
+        "depthUpdate_unused158" => {
+            // ...
+        }
+        "depthUpdate_unused159" => {
+            // ...
+        }
+        "depthUpdate_unused160" => {
+            // ...
+        }
+        "depthUpdate_unused161" => {
+            // ...
+        }
+        "depthUpdate_unused162" => {
+            // ...
+        }
+        "depthUpdate_unused163" => {
+            // ...
+        }
+        "depthUpdate_unused164" => {
+            // ...
+        }
+        "depthUpdate_unused165" => {
+            // ...
+        }
+        "depthUpdate_unused166" => {
+            // ...
+        }
+        "depthUpdate_unused167" => {
+            // ...
+        }
+        "depthUpdate_unused168" => {
+            // ...
+        }
+        "depthUpdate_unused169" => {
+            // ...
+        }
+        "depthUpdate_unused170" => {
+            // ...
+        }
+        "depthUpdate_unused171" => {
+            // ...
+        }
+        "depthUpdate_unused172" => {
+            // ...
+        }
+        "depthUpdate_unused173" => {
+            // ...
+        }
+        "depthUpdate_unused174" => {
+            // ...
+        }
+        "depthUpdate_unused175" => {
+            // ...
+        }
+        "depthUpdate_unused176" => {
+            // ...
+        }
+        "depthUpdate_unused177" => {
+            // ...
+        }
+        "depthUpdate_unused178" => {
+            // ...
+        }
+        "depthUpdate_unused179" => {
+            // ...
+        }
+        "depthUpdate_unused180" => {
+            // ...
+        }
+        "depthUpdate_unused181" => {
+            // ...
+        }
+        "depthUpdate_unused182" => {
+            // ...
+        }
+        "depthUpdate_unused183" => {
+            // ...
+        }
+        "depthUpdate_unused184" => {
+            // ...
+        }
+        "depthUpdate_unused185" => {
+            // ...
+        }
+        "depthUpdate_unused186" => {
+            // ...
+        }
+        "depthUpdate_unused187" => {
+            // ...
+        }
+        "depthUpdate_unused188" => {
+            // ...
+        }
+        "depthUpdate_unused189" => {
+            // ...
+        }
+        "depthUpdate_unused190" => {
+            // ...
+        }
+        "depthUpdate_unused191" => {
+            // ...
+        }
+        "depthUpdate_unused192" => {
+            // ...
+        }
+        "depthUpdate_unused193" => {
+            // ...
+        }
+        "depthUpdate_unused194" => {
+            // ...
+        }
+        "depthUpdate_unused195" => {
+            // ...
+        }
+        "depthUpdate_unused196" => {
+            // ...
+        }
+        "depthUpdate_unused197" => {
+            // ...
+        }
+        "depthUpdate_unused198" => {
+            // ...
+        }
+        "depthUpdate_unused199" => {
+            // ...
+        }
+        "depthUpdate_unused200" => {
+            // ...
+        }
+        "depthUpdate_unused201" => {
+            // ...
+        }
+        "depthUpdate_unused202" => {
+            // ...
+        }
+        "depthUpdate_unused203" => {
+            // ...
+        }
+        "depthUpdate_unused204" => {
+            // ...
+        }
+        "depthUpdate_unused205" => {
+            // ...
+        }
+        "depthUpdate_unused206" => {
+            // ...
+        }
+        "depthUpdate_unused207" => {
+            // ...
+        }
+        "depthUpdate_unused208" => {
+            // ...
+        }
+        "depthUpdate_unused209" => {
+            // ...
+        }
+        "depthUpdate_unused210" => {
+            // ...
+        }
+        "depthUpdate_unused211" => {
+            // ...
+        }
+        "depthUpdate_unused212" => {
+            // ...
+        }
+        "depthUpdate_unused213" => {
+            // ...
+        }
+        "depthUpdate_unused214" => {
+            // ...
+        }
+        "depthUpdate_unused215" => {
+            // ...
+        }
+        "depthUpdate_unused216" => {
+            // ...
+        }
+        "depthUpdate_unused217" => {
+            // ...
+        }
+        "depthUpdate_unused218" => {
+            // ...
+        }
+        "depthUpdate_unused219" => {
+            // ...
+        }
+        "depthUpdate_unused220" => {
+            // ...
+        }
+        "depthUpdate_unused221" => {
+            // ...
+        }
+        "depthUpdate_unused222" => {
+            // ...
+        }
+        "depthUpdate_unused223" => {
+            // ...
+        }
+        "depthUpdate_unused224" => {
+            // ...
+        }
+        "depthUpdate_unused225" => {
+            // ...
+        }
+        "depthUpdate_unused226" => {
+            // ...
+        }
+        "depthUpdate_unused227" => {
+            // ...
+        }
+        "depthUpdate_unused228" => {
+            // ...
+        }
+        "depthUpdate_unused229" => {
+            // ...
+        }
+        "depthUpdate_unused230" => {
+            // ...
+        }
+        "depthUpdate_unused231" => {
+            // ...
+        }
+        "depthUpdate_unused232" => {
+            // ...
+        }
+        "depthUpdate_unused233" => {
+            // ...
+        }
+        "depthUpdate_unused234" => {
+            // ...
+        }
+        "depthUpdate_unused235" => {
+            // ...
+        }
+        "depthUpdate_unused236" => {
+            // ...
+        }
+        "depthUpdate_unused237" => {
+            // ...
+        }
+        "depthUpdate_unused238" => {
+            // ...
+        }
+        "depthUpdate_unused239" => {
+            // ...
+        }
+        "depthUpdate_unused240" => {
+            // ...
+        }
+        "depthUpdate_unused241" => {
+            // ...
+        }
+        "depthUpdate_unused242" => {
+            // ...
+        }
+        "depthUpdate_unused243" => {
+            // ...
+        }
+        "depthUpdate_unused244" => {
+            // ...
+        }
+        "depthUpdate_unused245" => {
+            // ...
+        }
+        "depthUpdate_unused246" => {
+            // ...
+        }
+        "depthUpdate_unused247" => {
+            // ...
+        }
+        "depthUpdate_unused248" => {
+            // ...
+        }
+        "depthUpdate_unused249" => {
+            // ...
+        }
+        "depthUpdate_unused250" => {
+            // ...
+        }
+        "depthUpdate_unused251" => {
+            // ...
+        }
+        "depthUpdate_unused252" => {
+            // ...
+        }
+        "depthUpdate_unused253" => {
+            // ...
+        }
+        "depthUpdate_unused254" => {
+            // ...
+        }
+        "depthUpdate_unused255" => {
+            // ...
+        }
+        "depthUpdate_unused256" => {
+            // ...
+        }
+        "depthUpdate_unused257" => {
+            // ...
+        }
+        "depthUpdate_unused258" => {
+            // ...
+        }
+        "depthUpdate_unused259" => {
+            // ...
+        }
+        "depthUpdate_unused260" => {
+            // ...
+        }
+        "depthUpdate_unused261" => {
+            // ...
+        }
+        "depthUpdate_unused262" => {
+            // ...
+        }
+        "depthUpdate_unused263" => {
+            // ...
+        }
+        "depthUpdate_unused264" => {
+            // ...
+        }
+        "depthUpdate_unused265" => {
+            // ...
+        }
+        "depthUpdate_unused266" => {
+            // ...
+        }
+        "depthUpdate_unused267" => {
+            // ...
+        }
+        "depthUpdate_unused268" => {
+            // ...
+        }
+        "depthUpdate_unused269" => {
+            // ...
+        }
+        "depthUpdate_unused270" => {
+            // ...
+        }
+        "depthUpdate_unused271" => {
+            // ...
+        }
+        "depthUpdate_unused272" => {
+            // ...
+        }
+        "depthUpdate_unused273" => {
+            // ...
+        }
+        "depthUpdate_unused274" => {
+            // ...
+        }
+        "depthUpdate_unused275" => {
+            // ...
+        }
+        "depthUpdate_unused276" => {
+            // ...
+        }
+        "depthUpdate_unused277" => {
+            // ...
+        }
+        "depthUpdate_unused278" => {
+            // ...
+        }
+        "depthUpdate_unused279" => {
+            // ...
+        }
+        "depthUpdate_unused280" => {
+            // ...
+        }
+        "depthUpdate_unused281" => {
+            // ...
+        }
+        "depthUpdate_unused282" => {
+            // ...
+        }
+        "depthUpdate_unused283" => {
+            // ...
+        }
+        "depthUpdate_unused284" => {
+            // ...
+        }
+        "depthUpdate_unused285" => {
+            // ...
+        }
+        "depthUpdate_unused286" => {
+            // ...
+        }
+        "depthUpdate_unused287" => {
+            // ...
+        }
+        "depthUpdate_unused288" => {
+            // ...
+        }
+        "depthUpdate_unused289" => {
+            // ...
+        }
+        "depthUpdate_unused290" => {
+            // ...
+        }
+        "depthUpdate_unused291" => {
+            // ...
+        }
+        "depthUpdate_unused292" => {
+            // ...
+        }
+        "depthUpdate_unused293" => {
+            // ...
+        }
+        "depthUpdate_unused294" => {
+            // ...
+        }
+        "depthUpdate_unused295" => {
+            // ...
+        }
+        "depthUpdate_unused296" => {
+            // ...
+        }
+        "depthUpdate_unused297" => {
+            // ...
+        }
+        "depthUpdate_unused298" => {
+            // ...
+        }
+        "depthUpdate_unused299" => {
+            // ...
+        }
+        "depthUpdate_unused300" => {
+            // ...
+        }
+        "depthUpdate_unused301" => {
+            // ...
+        }
+        "depthUpdate_unused302" => {
+            // ...
+        }
+        "depthUpdate_unused303" => {
+            // ...
+        }
+        "depthUpdate_unused304" => {
+            // ...
+        }
+        "depthUpdate_unused305" => {
+            // ...
+        }
+        "depthUpdate_unused306" => {
+            // ...
+        }
+        "depthUpdate_unused307" => {
+            // ...
+        }
+        "depthUpdate_unused308" => {
+            // ...
+        }
+        "depthUpdate_unused309" => {
+            // ...
+        }
+        "depthUpdate_unused310" => {
+            // ...
+        }
+        "depthUpdate_unused311" => {
+            // ...
+        }
+        "depthUpdate_unused312" => {
+            // ...
+        }
+        "depthUpdate_unused313" => {
+            // ...
+        }
+        "depthUpdate_unused314" => {
+            // ...
+        }
+        "depthUpdate_unused315" => {
+            // ...
+        }
+        "depthUpdate_unused316" => {
+            // ...
+        }
+        "depthUpdate_unused317" => {
+            // ...
+        }
+        "depthUpdate_unused318" => {
+            // ...
+        }
+        "depthUpdate_unused319" => {
+            // ...
+        }
+        "depthUpdate_unused320" => {
+            // ...
+        }
+        "depthUpdate_unused321" => {
+            // ...
+        }
+        "depthUpdate_unused322" => {
+            // ...
+        }
+        "depthUpdate_unused323" => {
+            // ...
+        }
+        "depthUpdate_unused324" => {
+            // ...
+        }
+        "depthUpdate_unused325" => {
+            // ...
+        }
+        "depthUpdate_unused326" => {
+            // ...
+        }
+        "depthUpdate_unused327" => {
+            // ...
+        }
+        "depthUpdate_unused328" => {
+            // ...
+        }
+        "depthUpdate_unused329" => {
+            // ...
+        }
+        "depthUpdate_unused330" => {
+            // ...
+        }
+        "depthUpdate_unused331" => {
+            // ...
+        }
+        "depthUpdate_unused332" => {
+            // ...
+        }
+        "depthUpdate_unused333" => {
+            // ...
+        }
+        "depthUpdate_unused334" => {
+            // ...
+        }
+        "depthUpdate_unused335" => {
+            // ...
+        }
+        "depthUpdate_unused336" => {
+            // ...
+        }
+        "depthUpdate_unused337" => {
+            // ...
+        }
+        "depthUpdate_unused338" => {
+            // ...
+        }
+        "depthUpdate_unused339" => {
+            // ...
+        }
+        "depthUpdate_unused340" => {
+            // ...
+        }
+        "depthUpdate_unused341" => {
+            // ...
+        }
+        "depthUpdate_unused342" => {
+            // ...
+        }
+        "depthUpdate_unused343" => {
+            // ...
+        }
+        "depthUpdate_unused344" => {
+            // ...
+        }
+        "depthUpdate_unused345" => {
+            // ...
+        }
+        "depthUpdate_unused346" => {
+            // ...
+        }
+        "depthUpdate_unused347" => {
+            // ...
+        }
+        "depthUpdate_unused348" => {
+            // ...
+        }
+        "depthUpdate_unused349" => {
+            // ...
+        }
+        "depthUpdate_unused350" => {
+            // ...
+        }
+        "depthUpdate_unused351" => {
+            // ...
+        }
+        "depthUpdate_unused352" => {
+            // ...
+        }
+        "depthUpdate_unused353" => {
+            // ...
+        }
+        "depthUpdate_unused354" => {
+            // ...
+        }
+        "depthUpdate_unused355" => {
+            // ...
+        }
+        "depthUpdate_unused356" => {
+            // ...
+        }
+        "depthUpdate_unused357" => {
+            // ...
+        }
+        "depthUpdate_unused358" => {
+            // ...
+        }
+        "depthUpdate_unused359" => {
+            // ...
+        }
+        "depthUpdate_unused360" => {
+            // ...
+        }
+        "depthUpdate_unused361" => {
+            // ...
+        }
+        "depthUpdate_unused362" => {
+            // ...
+        }
+        "depthUpdate_unused363" => {
+            // ...
+        }
+        "depthUpdate_unused364" => {
+            // ...
+        }
+        "depthUpdate_unused365" => {
+            // ...
+        }
+        "depthUpdate_unused366" => {
+            // ...
+        }
+        "depthUpdate_unused367" => {
+            // ...
+        }
+        "depthUpdate_unused368" => {
+            // ...
+        }
+        "depthUpdate_unused369" => {
+            // ...
+        }
+        "depthUpdate_unused370" => {
+            // ...
+        }
+        "depthUpdate_unused371" => {
+            // ...
+        }
+        "depthUpdate_unused372" => {
+            // ...
+        }
+        "depthUpdate_unused373" => {
+            // ...
+        }
+        "depthUpdate_unused374" => {
+            // ...
+        }
+        "depthUpdate_unused375" => {
+            // ...
+        }
+        "depthUpdate_unused376" => {
+            // ...
+        }
+        "depthUpdate_unused377" => {
+            // ...
+        }
+        "depthUpdate_unused378" => {
+            // ...
+        }
+        "depthUpdate_unused379" => {
+            // ...
+        }
+        "depthUpdate_unused380" => {
+            // ...
+        }
+        "depthUpdate_unused381" => {
+            // ...
+        }
+        "depthUpdate_unused382" => {
+            // ...
+        }
+        "depthUpdate_unused383" => {
+            // ...
+        }
+        "depthUpdate_unused384" => {
+            // ...
+        }
+        "depthUpdate_unused385" => {
+            // ...
+        }
+        "depthUpdate_unused386" => {
+            // ...
+        }
+        "depthUpdate_unused387" => {
+            // ...
+        }
+        "depthUpdate_unused388" => {
+            // ...
+        }
+        "depthUpdate_unused389" => {
+            // ...
+        }
+        "depthUpdate_unused390" => {
+            // ...
+        }
+        "depthUpdate_unused391" => {
+            // ...
+        }
+        "depthUpdate_unused392" => {
+            // ...
+        }
+        "depthUpdate_unused393" => {
+            // ...
+        }
+        "depthUpdate_unused394" => {
+            // ...
+        }
+        "depthUpdate_unused395" => {
+            // ...
+        }
+        "depthUpdate_unused396" => {
+            // ...
+        }
+        "depthUpdate_unused397" => {
+            // ...
+        }
+        "depthUpdate_unused398" => {
+            // ...
+        }
+        "depthUpdate_unused399" => {
+            // ...
+        }
+        "depthUpdate_unused400" => {
+            // ...
+        }
+        "depthUpdate_unused401" => {
+            // ...
+        }
+        "depthUpdate_unused402" => {
+            // ...
+        }
+        "depthUpdate_unused403" => {
+            // ...
+        }
+        "depthUpdate_unused404" => {
+            // ...
+        }
+        "depthUpdate_unused405" => {
+            // ...
+        }
+        "depthUpdate_unused406" => {
+            // ...
+        }
+        "depthUpdate_unused407" => {
+            // ...
+        }
+        "depthUpdate_unused408" => {
+            // ...
+        }
+        "depthUpdate_unused409" => {
+            // ...
+        }
+        "depthUpdate_unused410" => {
+            // ...
+        }
+        "depthUpdate_unused411" => {
+            // ...
+        }
+        "depthUpdate_unused412" => {
+            // ...
+        }
+        "depthUpdate_unused413" => {
+            // ...
+        }
+        "depthUpdate_unused414" => {
+            // ...
+        }
+        "depthUpdate_unused415" => {
+            // ...
+        }
+        "depthUpdate_unused416" => {
+            // ...
+        }
+        "depthUpdate_unused417" => {
+            // ...
+        }
+        "depthUpdate_unused418" => {
+            // ...
+        }
+        "depthUpdate_unused419" => {
+            // ...
+        }
+        "depthUpdate_unused420" => {
+            // ...
+        }
+        "depthUpdate_unused421" => {
+            // ...
+        }
+        "depthUpdate_unused422" => {
+            // ...
+        }
+        "depthUpdate_unused423" => {
+            // ...
+        }
+        "depthUpdate_unused424" => {
+            // ...
+        }
+        "depthUpdate_unused425" => {
+            // ...
+        }
+        "depthUpdate_unused426" => {
+            // ...
+        }
+        "depthUpdate_unused427" => {
+            // ...
+        }
+        "depthUpdate_unused428" => {
+            // ...
+        }
+        "depthUpdate_unused429" => {
+            // ...
+        }
+        "depthUpdate_unused430" => {
+            // ...
+        }
+        "depthUpdate_unused431" => {
+            // ...
+        }
+        "depthUpdate_unused432" => {
+            // ...
+        }
+        "depthUpdate_unused433" => {
+            // ...
+        }
+        "depthUpdate_unused434" => {
+            // ...
+        }
+        "depthUpdate_unused435" => {
+            // ...
+        }
+        "depthUpdate_unused436" => {
+            // ...
+        }
+        "depthUpdate_unused437" => {
+            // ...
+        }
+        "depthUpdate_unused438" => {
+            // ...
+        }
+        "depthUpdate_unused439" => {
+            // ...
+        }
+        "depthUpdate_unused440" => {
+            // ...
+        }
+        "depthUpdate_unused441" => {
+            // ...
+        }
+        "depthUpdate_unused442" => {
+            // ...
+        }
+        "depthUpdate_unused443" => {
+            // ...
+        }
+        "depthUpdate_unused444" => {
+            // ...
+        }
+        "depthUpdate_unused445" => {
+            // ...
+        }
+        "depthUpdate_unused446" => {
+            // ...
+        }
+        "depthUpdate_unused447" => {
+            // ...
+        }
+        "depthUpdate_unused448" => {
+            // ...
+        }
+        "depthUpdate_unused449" => {
+            // ...
+        }
+        "depthUpdate_unused450" => {
+            // ...
+        }
+        "depthUpdate_unused451" => {
+            // ...
+        }
+        "depthUpdate_unused452" => {
+            // ...
+        }
+        "depthUpdate_unused453" => {
+            // ...
+        }
+        "depthUpdate_unused454" => {
+            // ...
+        }
+        "depthUpdate_unused455" => {
+            // ...
+        }
+        "depthUpdate_unused456" => {
+            // ...
+        }
+        "depthUpdate_unused457" => {
+            // ...
+        }
+        "depthUpdate_unused458" => {
+            // ...
+        }
+        "depthUpdate_unused459" => {
+            // ...
+        }
+        "depthUpdate_unused460" => {
+            // ...
+        }
+        "depthUpdate_unused461" => {
+            // ...
+        }
+        "depthUpdate_unused462" => {
+            // ...
+        }
+        "depthUpdate_unused463" => {
+            // ...
+        }
+        "depthUpdate_unused464" => {
+            // ...
+        }
+        "depthUpdate_unused465" => {
+            // ...
+        }
+        "depthUpdate_unused466" => {
+            // ...
+        }
+        "depthUpdate_unused467" => {
+            // ...
+        }
+        "depthUpdate_unused468" => {
+            // ...
+        }
+        "depthUpdate_unused469" => {
+            // ...
+        }
+        "depthUpdate_unused470" => {
+            // ...
+        }
+        "depthUpdate_unused471" => {
+            // ...
+        }
+        "depthUpdate_unused472" => {
+            // ...
+        }
+        "depthUpdate_unused473" => {
+            // ...
+        }
+        "depthUpdate_unused474" => {
+            // ...
+        }
+        "depthUpdate_unused475" => {
+            // ...
+        }
+        "depthUpdate_unused476" => {
+            // ...
+        }
+        "depthUpdate_unused477" => {
+            // ...
+        }
+        "depthUpdate_unused478" => {
+            // ...
+        }
+        "depthUpdate_unused479" => {
+            // ...
+        }
+        "depthUpdate_unused480" => {
+            // ...
+        }
+        "depthUpdate_unused481" => {
+            // ...
+        }
+        "depthUpdate_unused482" => {
+            // ...
+        }
+        "depthUpdate_unused483" => {
+            // ...
+        }
+        "depthUpdate_unused484" => {
+            // ...
+        }
+        "depthUpdate_unused485" => {
+            // ...
+        }
+        "depthUpdate_unused486" => {
+            // ...
+        }
+        "depthUpdate_unused487" => {
+            // ...
+        }
+        "depthUpdate_unused488" => {
+            // ...
+        }
+        "depthUpdate_unused489" => {
+            // ...
+        }
+        "depthUpdate_unused490" => {
+            // ...
+        }
+        "depthUpdate_unused491" => {
+            // ...
+        }
+        "depthUpdate_unused492" => {
+            // ...
+        }
+        "depthUpdate_unused493" => {
+            // ...
+        }
+        "depthUpdate_unused494" => {
+            // ...
+        }
+        "depthUpdate_unused495" => {
+            // ...
+        }
+        "depthUpdate_unused496" => {
+            // ...
+        }
+        "depthUpdate_unused497" => {
+            // ...
+        }
+        "depthUpdate_unused498" => {
+            // ...
+        }
+        "depthUpdate_unused499" => {
+            // ...
+        }
+        "depthUpdate_unused500" => {
+            // ...
+        }
+        } */
+        "aggTrade" => {
+            // Rolling (~60s) flow + VPIN-lite from aggTrade.
+            // We use exponential decay to keep buy/sell_usdt_60s bounded and meaningful as "last ~60s".
+            let sym = data["s"].as_str().unwrap_or("").to_string();
+            let p: f64 = data["p"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+            let q: f64 = data["q"].as_str().unwrap_or("0").parse().unwrap_or(0.0);
+            let m = data["m"].as_bool().unwrap_or(false);
+            let usdt = p * q;
+            let now_ms = Utc::now().timestamp_millis();
+
+            let mut s = app.write().await;
+            if let Some(mm) = s.markets.get_mut(&sym) {
+                if mm.flow_last_ms > 0 {
+                    let dt = (now_ms - mm.flow_last_ms).max(0) as f64;
+                    let decay = (-dt / 60_000.0).exp();
+                    mm.buy_usdt_60s *= decay;
+                    mm.sell_usdt_60s *= decay;
+                }
+                mm.flow_last_ms = now_ms;
+                if m {
+                    mm.sell_usdt_60s += usdt;
+                } else {
+                    mm.buy_usdt_60s += usdt;
+                }
+                mm.vpin = ((mm.buy_usdt_60s - mm.sell_usdt_60s).abs())
+                    / (mm.buy_usdt_60s + mm.sell_usdt_60s + 1.0);
+                update_regime_fields(_cfg, mm);
+            }
+        }
+        _ => {}
+    }
+
+    push_state(app, btx).await;
+    Ok(())
+}
+
+async fn handle_user(
+    _cfg: &crate::config::Config,
+    app: &Arc<RwLock<AppState>>,
+    btx: &broadcast::Sender<String>,
+    v: serde_json::Value,
+) -> anyhow::Result<()> {
+    // Binance WS-API user stream often wraps payload in { ... , "event": {...} }.
+    // We support both shapes.
+    let data = v.get("event").cloned().unwrap_or(v);
+    {
+        let mut s = app.write().await;
+        s.diagnostics.last_user_event_ms = Utc::now().timestamp_millis();
+    }
+
+    // Update balances if outboundAccountPosition arrives
+    let et = data.get("e").and_then(|x| x.as_str()).unwrap_or("");
+    if et == "outboundAccountPosition" {
+        let arr = data.get("B").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        let mut usdt = 0.0;
+        let mut btc = 0.0;
+        let mut eth = 0.0;
+
+        for b in arr {
+            let a = b.get("a").and_then(|x| x.as_str()).unwrap_or("");
+            let f: f64 = b
+                .get("f")
+                .and_then(|x| x.as_str())
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0.0);
+            match a {
+                "USDT" => usdt = f,
+                "BTC" => btc = f,
+                "ETH" => eth = f,
+                _ => {}
+            }
+        }
+
+        let mut s = app.write().await;
+        s.account.usdt_free = usdt;
+        s.account.btc_free = btc;
+        s.account.eth_free = eth;
+    }
+    // Track orders via executionReport so positions are cleared when TP/SL hits (or entry is canceled).
+    if et == "executionReport" {
+        let symbol = data.get("s").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let client_id = data.get("c").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let status = data.get("X").and_then(|x| x.as_str()).unwrap_or("").to_string(); // NEW/FILLED/CANCELED...
+        let exec_type = data.get("x").and_then(|x| x.as_str()).unwrap_or("").to_string();
+
+        let mut remove_list: Vec<String> = Vec::new();
+        {
+            let mut s = app.write().await;
+            let mut inc_trade = false;
+            let mut inc_exit = false;
+
+            for p in s.positions.iter_mut() {
+                if client_id == p.working_client_order_id {
+                    if status == "FILLED" {
+                        if !p.entry_counted {
+                            inc_trade = true;
+                            p.entry_counted = true;
+                        }
+                        p.stage = "ENTRY_FILLED".into();
+                    } else if status == "CANCELED" || status == "REJECTED" || status == "EXPIRED" {
+                        p.stage = "CANCELED".into();
+                        remove_list.push(p.list_client_order_id.clone());
+                    }
+                } else if client_id == p.tp_client_order_id {
+                    if status == "FILLED" {
+                        p.stage = "CLOSED_TP".into();
+                        inc_exit = true;
+                        remove_list.push(p.list_client_order_id.clone());
+                    }
+                } else if client_id == p.sl_client_order_id {
+                    if status == "FILLED" {
+                        p.stage = "CLOSED_SL".into();
+                        inc_exit = true;
+                        remove_list.push(p.list_client_order_id.clone());
+                    }
+                } else if p.time_exit_client_order_id.as_deref() == Some(&client_id) {
+                    if status == "FILLED" {
+                        p.stage = "CLOSED_TIME".into();
+                        inc_exit = true;
+                        remove_list.push(p.list_client_order_id.clone());
+                    }
+                }
+            }
+
+            if inc_trade {
+                s.runtime.trades_today = s.runtime.trades_today.saturating_add(1);
+                s.runtime.entry_fills_today = s.runtime.entry_fills_today.saturating_add(1);
+            }
+            if inc_exit {
+                s.runtime.exit_fills_today = s.runtime.exit_fills_today.saturating_add(1);
+            }
+
+            if !remove_list.is_empty() {
+                s.positions.retain(|p| !remove_list.contains(&p.list_client_order_id));
+            }
+
+            if !symbol.is_empty() {
+                s.runtime.last_decision = format!("USER {}", symbol);
+                s.runtime.last_reason =
+                    format!("executionReport cid={} status={} execType={}", client_id, status, exec_type);
+            }
+        }
+
+        push_state(app, btx).await;
+        return Ok(());
+    }
+
+
+
+    push_state(app, btx).await;
+    Ok(())
+}
+
+async fn try_trade(
+    cfg: &crate::config::Config,
+    app: &Arc<RwLock<AppState>>,
+    btx: &broadcast::Sender<String>,
+    rest: &crate::binance_rest::BinanceRest,
+    rules: &Arc<HashMap<String, SymbolRules>>,
+) -> anyhow::Result<()> {
+    let now = Utc::now().timestamp_millis();
+
+    // Time-exit (scalping): close positions that exceed max_hold_minutes to keep trade frequency up.
+    if cfg.bot.max_hold_minutes > 0 {
+        let snapshot = app.read().await.clone();
+        let max_ms = (cfg.bot.max_hold_minutes as i64) * 60_000;
+        let mut to_close: Vec<crate::state::Position> = Vec::new();
+        for p in snapshot.positions.iter() {
+            if (p.stage == "ENTRY_FILLED" || p.stage == "WORKING") && (now - p.opened_at_ms) > max_ms {
+                to_close.push(p.clone());
+            }
+        }
+        drop(snapshot);
+
+        for p in to_close {
+            // Cancel OCO list first
+            {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: now,
+                        symbol: p.symbol.clone(),
+                        decision: "TIME_EXIT_CANCEL_REQ".into(),
+                        reason: format!("listClientOrderId={}", p.list_client_order_id),
+                    },
+                );
+            }
+            if let Err(e) = rest.cancel_order_list(&p.symbol, &p.list_client_order_id).await {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: p.symbol.clone(),
+                        decision: "TIME_EXIT_CANCEL_ERR".into(),
+                        reason: format!("{e:#}"),
+                    },
+                );
+                warn!("time-exit cancel_order_list failed for {}: {e:#}", p.symbol);
+            }
+
+            // Confirm cancel via openOrders(symbol):
+            // If SELL orders (tp/sl) remain open after timeout -> SAFE_BLOCK (no market sell).
+            let mut cancel_confirmed = false;
+            let deadline = Utc::now().timestamp_millis() + 4_000; // policy: 4s
+            while Utc::now().timestamp_millis() < deadline {
+                let open = match rest.get_open_orders(&p.symbol).await {
+                    Ok(v) => v,
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        continue;
+                    }
+                };
+                let arr = open.as_array().cloned().unwrap_or_default();
+                let mut still_open = false;
+                for o in arr {
+                    let side = o.get("side").and_then(|x| x.as_str()).unwrap_or("");
+                    if side != "SELL" {
+                        continue;
+                    }
+                    let cid = o.get("clientOrderId").and_then(|x| x.as_str()).unwrap_or("");
+                    if cid == p.tp_client_order_id || cid == p.sl_client_order_id {
+                        still_open = true;
+                        break;
+                    }
+                }
+                if !still_open {
+                    cancel_confirmed = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            if !cancel_confirmed {
+                let mut s = app.write().await;
+                s.runtime.last_decision = format!("SAFE_BLOCK {}", p.symbol);
+                s.runtime.last_reason = "Time-exit blocked: open SELL orders still present after cancel_order_list".into();
+                let reason_txt = s.runtime.last_reason.clone();
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: p.symbol.clone(),
+                        decision: "TIME_EXIT_SAFE_BLOCK".into(),
+                        reason: reason_txt,
+                    },
+                );
+                push_state(app, btx).await;
+                continue;
+            } else {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: p.symbol.clone(),
+                        decision: "TIME_EXIT_CANCEL_CONFIRMED".into(),
+                        reason: "openOrders: tp/sl not present".into(),
+                    },
+                );
+            }
+
+            // Sell ONLY what is actually free (avoids -2010 if balance is locked / partial fills / fees).
+            let base = base_asset_from_symbol(&p.symbol);
+            let mut free_qty: f64 = 0.0;
+            if let Ok(v) = rest.get_account().await {
+                let arr = v.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                for b in arr {
+                    let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
+                    if a == base {
+                        free_qty = b
+                            .get("free")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("0")
+                            .parse()
+                            .unwrap_or(0.0);
+                        break;
+                    }
+                }
+            }
+            let rules = rules.get(&p.symbol).cloned().unwrap_or(SymbolRules {
+                symbol: p.symbol.clone(),
+                tick_size: 1e-8,
+                step_size: 1e-8,
+                min_qty: 0.0,
+                min_notional: 0.0,
+            });
+            let qty_to_sell = rules.quantize_qty_down(f64::min(free_qty, p.qty).max(0.0));
+            if qty_to_sell <= 0.0 {
+                let mut s = app.write().await;
+                s.runtime.last_decision = format!("TIME_EXIT {}", p.symbol);
+                s.runtime.last_reason = format!("SELL_SKIPPED free_qty={:.8}", free_qty);
+                let reason_txt = s.runtime.last_reason.clone();
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: now,
+                        symbol: p.symbol.clone(),
+                        decision: "TIME_EXIT_SELL_SKIPPED".into(),
+                        reason: reason_txt,
+                    },
+                );
+                push_state(app, btx).await;
+                continue;
+            }
+
+            // Market sell to flatten exposure (accepted/fill confirmed later via executionReport)
+            let cid = format!("tex_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+            {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: now,
+                        symbol: p.symbol.clone(),
+                        decision: "TIME_EXIT_SELL_REQ".into(),
+                        reason: format!("qty={qty_to_sell:.8} cid={cid}"),
+                    },
+                );
+            }
+            let sell_res = rest.place_market_sell(&p.symbol, qty_to_sell, &cid).await;
+            if let Err(e) = sell_res {
+                let mut s = app.write().await;
+                s.runtime.last_decision = format!("TIME_EXIT_SELL_ERR {}", p.symbol);
+                s.runtime.last_reason = format!("{e:#}");
+                let reason_txt = s.runtime.last_reason.clone();
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: p.symbol.clone(),
+                        decision: "TIME_EXIT_SELL_ERR".into(),
+                        reason: reason_txt,
+                    },
+                );
+                push_state(app, btx).await;
+                continue;
+            }
+            {
+                let mut s = app.write().await;
+                for pp in s.positions.iter_mut() {
+                    if pp.list_client_order_id == p.list_client_order_id {
+                        pp.time_exit_client_order_id = Some(cid.clone());
+                        pp.stage = "CLOSING_TIME".into();
+                        break;
+                    }
+                }
+                s.runtime.last_decision = format!("TIME_EXIT {}", p.symbol);
+                s.runtime.last_reason = format!(
+                    "max_hold_minutes={} qty_req={:.8} qty_sold={:.8} cancel_confirmed={}",
+                    cfg.bot.max_hold_minutes,
+                    p.qty,
+                    qty_to_sell,
+                    cancel_confirmed
+                );
+                let reason_txt = s.runtime.last_reason.clone();
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: now,
+                        symbol: p.symbol.clone(),
+                        decision: "TIME_EXIT".into(),
+                        reason: reason_txt,
+                    },
+                );
+            }
+            push_state(app, btx).await;
+        }
+    }
+
+    // Reconcile stuck CLOSING_TIME: if no open SELL orders and free base qty ~0 -> remove position to unblock.
+    {
+        let snapshot = app.read().await.clone();
+        let mut to_reconcile: Vec<crate::state::Position> = Vec::new();
+        for p in snapshot.positions.iter() {
+            if p.stage == "CLOSING_TIME" {
+                to_reconcile.push(p.clone());
+            }
+        }
+        drop(snapshot);
+        for p in to_reconcile {
+            // openOrders check
+            let mut still_open_sell = false;
+            if let Ok(v) = rest.get_open_orders(&p.symbol).await {
+                let arr = v.as_array().cloned().unwrap_or_default();
+                for o in arr {
+                    let side = o.get("side").and_then(|x| x.as_str()).unwrap_or("");
+                    if side == "SELL" {
+                        still_open_sell = true;
+                        break;
+                    }
+                }
+            }
+            if still_open_sell {
+                continue;
+            }
+
+            // free balance check
+            let base = base_asset_from_symbol(&p.symbol);
+            let mut free_qty: f64 = 0.0;
+            if let Ok(v) = rest.get_account().await {
+                let arr = v.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                for b in arr {
+                    let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
+                    if a == base {
+                        free_qty = b
+                            .get("free")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("0")
+                            .parse()
+                            .unwrap_or(0.0);
+                        break;
+                    }
+                }
+            }
+
+            let rules = rules.get(&p.symbol).cloned().unwrap_or(SymbolRules {
+                symbol: p.symbol.clone(),
+                tick_size: 1e-8,
+                step_size: 1e-8,
+                min_qty: 0.0,
+                min_notional: 0.0,
+            });
+            let free_q = rules.quantize_qty_down(free_qty.max(0.0));
+
+            if free_q <= 0.0 {
+                let mut s = app.write().await;
+                s.positions.retain(|pp| pp.list_client_order_id != p.list_client_order_id);
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: p.symbol.clone(),
+                        decision: "CLOSE_RECONCILE".into(),
+                        reason: "No open SELL orders and free balance is zero; removing stuck CLOSING_TIME".into(),
+                    },
+                );
+                push_state(app, btx).await;
+            } else {
+                // Retry sell of free qty
+                let cid = format!("rex_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+                if let Err(e) = rest.place_market_sell(&p.symbol, free_q, &cid).await {
+                    let mut s = app.write().await;
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            symbol: p.symbol.clone(),
+                            decision: "CLOSE_RETRY_SELL_ERR".into(),
+                            reason: format!("{e:#}"),
+                        },
+                    );
+                    warn!("close retry market sell failed for {}: {e:#}", p.symbol);
+                }
+                let mut s = app.write().await;
+                for pp in s.positions.iter_mut() {
+                    if pp.list_client_order_id == p.list_client_order_id {
+                        pp.time_exit_client_order_id = Some(cid.clone());
+                    }
+                }
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: p.symbol.clone(),
+                        decision: "CLOSE_RETRY_SELL".into(),
+                        reason: format!("Retry market sell free_qty={free_q:.8} cid={cid}"),
+                    },
+                );
+                push_state(app, btx).await;
+            }
+        }
+    }
+
+    // Entry-timeout: إذا كان أمر الدخول (working) معلّق لفترة طويلة، نلغيه حتى لا يعلق البوت.
+    if cfg.bot.entry_timeout_ms > 0 {
+        let snapshot = app.read().await.clone();
+        let mut expired: Vec<(String, String)> = Vec::new(); // (symbol, listClientOrderId)
+        for p in snapshot.positions.iter() {
+            if p.stage == "WORKING" && (now - p.opened_at_ms) > (cfg.bot.entry_timeout_ms as i64) {
+                expired.push((p.symbol.clone(), p.list_client_order_id.clone()));
+            }
+        }
+        drop(snapshot);
+
+        for (sym, list_cid) in expired {
+            if let Err(e) = rest.cancel_order_list(&sym, &list_cid).await {
+                warn!("entry_timeout cancel_order_list failed for {sym}: {e:#}");
+            }
+            {
+            let mut s = app.write().await;
+            s.positions.retain(|p| p.list_client_order_id != list_cid);
+            s.runtime.last_decision = format!("CANCEL_TIMEOUT {}", sym);
+                s.runtime.last_reason = format!(
+                    "entry_timeout_ms={} listClientOrderId={}",
+                    cfg.bot.entry_timeout_ms, list_cid
+                );
+            }
+            push_state(app, btx).await;
+        }
+    }
+
+
+
+    // daily reset (UTC) — لا نستخدم last_decision كـ marker حتى لا نخرب الـ UI.
+    {
+        let day = Utc::now().format("%Y-%m-%d").to_string();
+        let mut s = app.write().await;
+        if s.runtime.last_reset_day_utc != day {
+            s.runtime.last_reset_day_utc = day;
+            s.runtime.trades_today = 0;
+            s.runtime.signals_today = 0;
+            s.runtime.entry_fills_today = 0;
+            s.runtime.exit_fills_today = 0;
+        }
+    }
+
+    let snap = app.read().await.clone();
+
+    // --- Holding awareness + per-symbol debug (always computed, even if we early-return) ---
+    let mut manual_holdings: Vec<ManualHolding> = Vec::new();
+    let mut per_symbol_debug: HashMap<String, String> = HashMap::new();
+
+    let holding_enabled = snap.runtime.holding_awareness_enabled;
+    let holding_min_usdt = snap.runtime.holding_min_usdt_value;
+    let holding_policy = snap.runtime.holding_policy.clone(); // "block" | "warn"
+
+    for sym in &cfg.bot.symbols {
+        let m = snap.markets.get(sym);
+        if m.is_none() {
+            per_symbol_debug.insert(sym.clone(), "NO_DATA: missing market snapshot".into());
+            continue;
+        }
+        let m = m.unwrap();
+
+        let mid = if m.bid > 0.0 && m.ask > 0.0 {
+            (m.bid + m.ask) / 2.0
+        } else {
+            m.last_price
+        };
+
+        let base = base_asset_from_symbol(sym);
+        // Prefer reconciled base_total from REST (includes locked in OCO), fallback to balances_free.
+        let qty_total = if m.base_total > 0.0 {
+            m.base_total.max(0.0)
+        } else {
+            snap.account
+                .balances_free
+                .get(&base)
+                .cloned()
+                .unwrap_or(0.0)
+                .max(0.0)
+        };
+        let bot_qty: f64 = snap
+            .positions
+            .iter()
+            .filter(|p| p.symbol == *sym)
+            .map(|p| p.qty.max(0.0))
+            .sum();
+        // "Manual holding" means: holdings not explained by bot-managed qty.
+        // This matters even when a bot position exists (excess exposure).
+        let excess_qty = (qty_total - bot_qty).max(0.0);
+        let excess_value_usdt = (excess_qty * mid).max(0.0);
+
+        if holding_enabled && excess_value_usdt >= holding_min_usdt {
+            manual_holdings.push(ManualHolding {
+                symbol: sym.clone(),
+                asset: base.clone(),
+                qty: excess_qty,
+                value_usdt: excess_value_usdt,
+            });
+        }
+
+        // Base explanation from strategy (FIRST blocker).
+        let mut line = crate::strategy::explain(cfg, &snap.runtime, m);
+
+        // Holding policy annotation
+        if holding_enabled {
+            if manual_holdings.iter().any(|h| h.symbol == *sym) {
+                if holding_policy == "block" {
+                        line = format!(
+                            "BLOCKED: manual holding detected: {} {:.8} (~${:.2}). {}",
+                            base, excess_qty, excess_value_usdt, line
+                        );
+                } else {
+                        line = format!(
+                            "WARN: manual holding detected: {} {:.8} (~${:.2}). {}",
+                            base, excess_qty, excess_value_usdt, line
+                        );
+                }
+            }
+        }
+
+        // Confirmation progress (anti-fakeout)
+        let req = crate::strategy::confirm_required(cfg, m).max(1);
+        if req > 1 {
+            line = format!("{} | confirm={}/{}", line, m.confirm_buy_ticks, req);
+        }
+
+        per_symbol_debug.insert(sym.clone(), line);
+    }
+
+    // write back to state (so UI always shows WHY NOT TRADE)
+    {
+        let mut s = app.write().await;
+        s.manual_holdings = manual_holdings.clone();
+        s.per_symbol_debug = per_symbol_debug.clone();
+        // Exposure is per-symbol union (no double-count if a symbol has both bot position + excess manual).
+        let mut expo_syms: HashSet<String> = HashSet::new();
+        for p in &snap.positions {
+            expo_syms.insert(p.symbol.clone());
+        }
+        for h in &manual_holdings {
+            expo_syms.insert(h.symbol.clone());
+        }
+        s.exposure_summary = crate::state::ExposureSummary {
+            exposures: expo_syms.len(),
+            bot_positions: snap.positions.len(),
+            manual_holdings: manual_holdings.len(),
+            max_open_positions: snap.runtime.max_open_positions,
+        };
+    }
+    push_state(app, btx).await;
+
+    // exposure-aware max positions: bot positions + manual holdings count
+    let mut expo_syms: HashSet<String> = HashSet::new();
+    for p in &snap.positions {
+        expo_syms.insert(p.symbol.clone());
+    }
+    for h in &manual_holdings {
+        expo_syms.insert(h.symbol.clone());
+    }
+    let exposure_count = expo_syms.len();
+
+    if snap.runtime.kill_switch || snap.runtime.paused {
+        return Ok(());
+    }
+    if exposure_count >= (snap.runtime.max_open_positions as usize) {
+        let reason = format!(
+            "Exposure limit reached: exposures={} (bot_positions={} manual_holdings={}) max_open_positions={}",
+            exposure_count,
+            snap.positions.len(),
+            manual_holdings.len(),
+            snap.runtime.max_open_positions
+        );
+        {
+            let mut s = app.write().await;
+            s.runtime.last_decision = "BLOCKED_EXPOSURE".into();
+            s.runtime.last_reason = reason.clone();
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: "*".into(),
+                    decision: "BLOCKED_EXPOSURE".into(),
+                    reason,
+                },
+            );
+        }
+        push_state(app, btx).await;
+        return Ok(());
+    }
+    if snap.runtime.trades_today >= cfg.bot.max_trades_per_day {
+        return Ok(());
+    }
+    if now - snap.runtime.last_entry_ms < (cfg.bot.min_seconds_between_entries as i64 * 1000) {
+        return Ok(());
+    }
+
+    // optional session filter (regime): here it's a no-op placeholder
+    // you can later define your regime condition; for now we just expose the switch
+    if cfg.bot.session_filter_enabled {
+        // placeholder: do not block; you can plug a real regime detector later
+    }
+
+    // find first candidate that passes gates (with confirmation)
+    let mut best: Option<crate::strategy::Signal> = None;
+    let mut fails: Vec<String> = Vec::new();
+    let rt = snap.runtime.clone();
+    for sym in &cfg.bot.symbols {
+        let Some(m) = snap.markets.get(sym) else { continue; };
+        // do not open multiple positions on the same symbol
+        if snap.positions.iter().any(|p| p.symbol == m.symbol) {
+            continue;
+        }
+        // Holding block for that asset/symbol (BlockNewBuys)
+        if holding_enabled
+            && holding_policy == "block"
+            && manual_holdings.iter().any(|h| h.symbol == m.symbol)
+        {
+            continue;
+        }
+        match crate::strategy::decide(cfg, &rt, m) {
+            crate::strategy::Decision::TryBuy(sig) => {
+                let confirm_req = crate::strategy::confirm_required(cfg, m).max(1);
+                // confirmation counter update
+                let prev = m.confirm_buy_ticks;
+                let next = prev.saturating_add(1);
+                {
+                    let mut s = app.write().await;
+                    if let Some(mm) = s.markets.get_mut(sym) {
+                        mm.confirm_buy_ticks = next;
+                    }
+                }
+                if confirm_req > 1 && next < confirm_req {
+                    if fails.len() < 4 {
+                        fails.push(format!("{} CONFIRM {}/{}", sig.symbol, next, confirm_req));
+                    }
+                    continue;
+                }
+            best = Some(sig);
+            break;
+            }
+            crate::strategy::Decision::NoTrade { reason } => {
+                // reset confirmation on any fail
+                if m.confirm_buy_ticks > 0 {
+                    let mut s = app.write().await;
+                    if let Some(mm) = s.markets.get_mut(sym) {
+                        mm.confirm_buy_ticks = 0;
+                    }
+                }
+            if fails.len() < 4 {
+                    fails.push(format!("{} {}", m.symbol, reason));
+                }
+            }
+        }
+    }
+
+    let Some(sig) = best else {
+        {
+        let mut s = app.write().await;
+        s.runtime.last_decision = "NO_TRADE".into();
+        s.runtime.last_reason = if fails.is_empty() {
+            "No signal passed gates".into()
+        } else {
+            format!("No signal. Examples: {}", fails.join(" | "))
+        };
+            let reason_txt = s.runtime.last_reason.clone();
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: "*".into(),
+                    decision: "NO_TRADE".into(),
+                    reason: reason_txt,
+                },
+            );
+        }
+        push_state(app, btx).await;
+        return Ok(());
+    };
+    let symbol = sig.symbol.clone();
+    let reason = sig.reason.clone();
+    let notional_factor = sig.notional_factor.clamp(0.10, 1.0);
+
+    let m = match snap.markets.get(&symbol) {
+        Some(m) => m.clone(),
+        None => {
+            {
+            let mut s = app.write().await;
+            s.runtime.last_decision = "NO_TRADE".into();
+            s.runtime.last_reason = format!("Missing market snapshot for {symbol}");
+            }
+            push_state(app, btx).await;
+            return Ok(());
+        }
+    };
+
+    // --- Fill reconciliation for existing WORKING positions (WS fallback) ---
+    // If WS executionReport is missed, we still confirm entry fill via REST get_order(origClientOrderId).
+    {
+        let snapshot = app.read().await.clone();
+        let mut to_update: Vec<(String, String, String)> = Vec::new(); // (symbol, workingCid, stage)
+        for p in snapshot.positions.iter() {
+            if p.stage == "WORKING" || p.stage == "CLOSING_TIME" {
+                to_update.push((p.symbol.clone(), p.working_client_order_id.clone(), p.stage.clone()));
+            }
+        }
+        drop(snapshot);
+        for (sym, cid, stage) in to_update {
+            if stage != "WORKING" {
+                continue;
+            }
+            if let Ok(o) = rest.get_order(&sym, &cid).await {
+                let st = o.get("status").and_then(|x| x.as_str()).unwrap_or("");
+                if st == "FILLED" {
+                    let mut s = app.write().await;
+                    for p in s.positions.iter_mut() {
+                        if p.symbol == sym && p.working_client_order_id == cid && p.stage == "WORKING" {
+                            p.stage = "ENTRY_FILLED".into();
+                            // idempotent increment: only when we transition
+                            s.runtime.trades_today = s.runtime.trades_today.saturating_add(1);
+                            s.runtime.entry_fills_today = s.runtime.entry_fills_today.saturating_add(1);
+                            push_decision_log(
+                                &mut s.diagnostics,
+                                DecisionEntry {
+                                    ts_ms: now,
+                                    symbol: sym.clone(),
+                                    decision: "ENTRY_FILLED_REST".into(),
+                                    reason: format!("cid={cid}"),
+                                },
+                            );
+                            break;
+                        }
+                    }
+                    push_state(app, btx).await;
+                } else if st == "REJECTED" || st == "CANCELED" || st == "EXPIRED" {
+                    let mut s = app.write().await;
+                    s.positions.retain(|p| !(p.symbol == sym && p.working_client_order_id == cid));
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: now,
+                            symbol: sym.clone(),
+                            decision: "ENTRY_CLEARED_REST".into(),
+                            reason: format!("cid={cid} status={st}"),
+                        },
+                    );
+                    push_state(app, btx).await;
+                }
+            }
+        }
+    }
+
+    let rules = rules.get(&symbol).cloned().unwrap_or(SymbolRules {
+        symbol: symbol.clone(),
+        tick_size: 1e-8,
+        step_size: 1e-8,
+        min_qty: 0.0,
+        min_notional: 0.0,
+    });
+
+    // Entry price for maker order:
+    // Even when allow_taker_entry=true we START with LIMIT_MAKER at (best bid - nudge),
+    // then fallback to MARKET if not filled. A LIMIT_MAKER buy must NOT cross the ask,
+    // otherwise Binance rejects with: "Order would immediately match and take".
+    let raw_entry = m.bid * (1.0 - cfg.bot.maker_nudge_pct);
+    let mut entry_price = rules.quantize_price_down(raw_entry);
+    if entry_price >= m.ask {
+        // Ensure strictly below ask
+        entry_price = rules
+            .quantize_price_down((m.ask - rules.tick_size).max(0.0));
+    }
+    if entry_price <= 0.0 {
+        entry_price = rules.quantize_price_down((m.bid - rules.tick_size).max(0.0));
+    }
+
+    // size: notional capped + quantized + affordable clamp (avoid BINANCE -2010 insufficient balance)
+    let max_notional_cfg = cfg.bot.max_notional_per_trade * notional_factor;
+    // Leave headroom for fees/slippage; use account snapshot (REST refresher keeps it updated).
+    let usdt_free = snap.account.usdt_free.max(0.0);
+    let max_notional_afford = (usdt_free * 0.995).max(0.0);
+    let max_notional = max_notional_cfg.min(max_notional_afford);
+    let qty_raw = (max_notional / entry_price).max(0.0);
+    let mut qty = rules.quantize_qty_down(qty_raw);
+    if rules.min_qty > 0.0 && qty < rules.min_qty {
+        qty = rules.min_qty;
+    }
+    // enforce min notional if provided (but don't exceed available USDT)
+    if rules.min_notional > 0.0 && (qty * entry_price) < rules.min_notional {
+        let need_qty = (rules.min_notional / entry_price).max(qty);
+        qty = rules.quantize_qty_down(need_qty);
+    }
+    // final affordability check (after min_notional bump)
+    if qty * entry_price > usdt_free * 0.999 {
+        let qty2 = rules.quantize_qty_down((usdt_free * 0.995) / entry_price);
+        qty = qty.min(qty2);
+    }
+    if qty <= 0.0 || entry_price <= 0.0 {
+        {
+        let mut s = app.write().await;
+        s.runtime.last_decision = "NO_TRADE".into();
+            s.runtime.last_reason =
+                format!("Invalid qty/price after quantize: qty={qty} price={entry_price}");
+        }
+        push_state(app, btx).await;
+        return Ok(());
+    }
+
+    // OTOCO legs
+    let tp_price = rules.quantize_price_up(entry_price * (1.0 + cfg.strategy.tp_pct));
+    let sl_stop = rules.quantize_price_down(entry_price * (1.0 - cfg.strategy.sl_stop_pct));
+    let mut sl_limit = rules.quantize_price_down(sl_stop * (1.0 - cfg.strategy.sl_limit_extra_pct));
+    if sl_limit >= sl_stop {
+        sl_limit = rules.quantize_price_down((sl_stop - rules.tick_size).max(0.0));
+    }
+
+    // Binance clientOrderId has length limits; keep IDs short and deterministic.
+    // 例如: aoc_xxxxxxxxxxxxxxxx (<= 24 chars)
+    let mkid = |prefix: &str| -> String {
+        let u = uuid::Uuid::new_v4().simple().to_string();
+        format!("{}_{}", prefix, &u[..16])
+    };
+    let list_id = mkid("aoc");
+    let working_id = mkid("wrk");
+    let tp_id = mkid("tp");
+    let sl_id = mkid("sl");
+
+    // LIVE guardrail: real orders require BOTH:
+    // - runtime.live_trading_enabled = true (arm via UI/config)
+    // - env AURORA_LIVE=YES
+    // and dry_run must be false.
+    // IMPORTANT: runtime control-plane is authoritative while the process is running.
+    // config.toml values are only the boot defaults used to initialize runtime at startup.
+    // Otherwise you can get a dangerous mismatch where UI shows DryRun=OFF/LiveAllowed=TRUE
+    // but trading is still blocked because cfg.bot.dry_run remained true.
+    let dry_run_effective = snap.runtime.dry_run;
+    let live_armed = snap.runtime.live_trading_enabled;
+    let env_ok = snap.runtime.live_env_ok;
+    let can_place_orders = live_armed && env_ok && !dry_run_effective;
+
+    // If not armed, keep DRY behavior (WOULD_BUY) but still respect cooldown (anti-spam).
+    if !can_place_orders {
+    {
+        let mut s = app.write().await;
+            s.runtime.last_decision = format!("WOULD_BUY {}", symbol);
+        s.runtime.last_reason = format!(
+                "{} | qty={:.8} entry={:.8} thr={:.2}% dev={:.2}%",
+                reason,
+                qty,
+                entry_price,
+                m.final_threshold_pct,
+                m.deviation_pct.abs() * 100.0
+            );
+            // critical: throttle repeated WOULD_BUY spam
+            s.runtime.last_entry_ms = now;
+            s.runtime.signals_today = s.runtime.signals_today.saturating_add(1);
+            if let Some(mm) = s.markets.get_mut(&symbol) {
+                mm.confirm_buy_ticks = 0;
+            }
+            let reason_txt = s.runtime.last_reason.clone();
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "WOULD_BUY".into(),
+                    reason: reason_txt,
+                },
+            );
+        }
+        push_state(app, btx).await;
+        return Ok(());
+    }
+
+    {
+        let mut s = app.write().await;
+        s.runtime.last_decision = format!("PLACE_OTOCO {}", symbol);
+        s.runtime.last_reason = format!(
+            "{} | entry={:.8} qty={:.8} tp={:.8} sl_stop={:.8}",
+            reason, entry_price, qty, tp_price, sl_stop
+        );
+        // Critical: prevent duplicate entry attempts before we receive executionReport / before OCO is placed.
+        // We immediately mark the symbol as in-position (WORKING) and set cooldown.
+        s.runtime.last_entry_ms = now;
+        let already = s.positions.iter().any(|p| p.symbol == symbol && p.stage != "CLOSED");
+        if !already {
+        s.positions.push(crate::state::Position {
+            symbol: symbol.clone(),
+            side: "LONG".into(),
+            qty,
+            entry_price,
+            tp_price,
+            sl_stop,
+            sl_limit,
+            opened_at_ms: now,
+            stage: "WORKING".into(),
+            list_client_order_id: list_id.clone(),
+                // Initial working id is the planned entry cid (may be overwritten later on fallback).
+            working_client_order_id: working_id.clone(),
+            tp_client_order_id: tp_id.clone(),
+            sl_client_order_id: sl_id.clone(),
+                time_exit_client_order_id: None,
+                oco_list_id: None,
+                adopted: false,
+                oco_active: false,
+                entry_counted: false,
+                note: String::new(),
+                last_oco_attempt_ms: 0,
+            });
+        }
+        if let Some(mm) = s.markets.get_mut(&symbol) {
+            mm.confirm_buy_ticks = 0;
+        }
+        let reason_txt = s.runtime.last_reason.clone();
+        push_decision_log(
+            &mut s.diagnostics,
+            DecisionEntry {
+                ts_ms: now,
+                symbol: symbol.clone(),
+                decision: "TRY_BUY".into(),
+                reason: reason_txt,
+            },
+        );
+    }
+        push_state(app, btx).await;
+
+    // place OTOCO
+    // Maker->Taker fallback path (ONLY if allow_taker_entry=true):
+    // - Place LIMIT_MAKER entry
+    // - Wait for fill up to entry_fill_timeout_ms
+    // - If not filled: cancel + MARKET buy (fallback)
+    // - Then place OCO SELL (tp/sl)
+    //
+    // Default path (allow_taker_entry=false): keep existing OTOCO atomic placement.
+    let mut effective_working_cid = working_id.clone();
+    let mut entry_filled_now = false;
+    let resp = if cfg.bot.allow_taker_entry {
+        // 1) place maker entry
+        {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "BUY_PLACED".into(),
+                    reason: format!(
+                        "LIMIT_MAKER qty={qty:.8} price={entry_price:.8} cid={working_id}"
+                    ),
+                },
+            );
+        }
+        let _entry = rest
+            .place_limit_maker(&symbol, "BUY", qty, entry_price, &working_id)
+            .await?;
+
+        // 2) poll order status
+        let deadline = now + cfg.bot.entry_fill_timeout_ms as i64;
+        let mut filled = false;
+        let mut exec_qty = 0.0;
+        while Utc::now().timestamp_millis() < deadline {
+            if let Ok(o) = rest.get_order(&symbol, &working_id).await {
+                let st = o.get("status").and_then(|x| x.as_str()).unwrap_or("");
+                exec_qty = o
+                    .get("executedQty")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("0")
+                    .parse()
+                    .unwrap_or(exec_qty);
+                if st == "FILLED" {
+                    filled = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+
+        if filled {
+            entry_filled_now = true;
+            {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: symbol.clone(),
+                        decision: "BUY_FILLED".into(),
+                        reason: format!("cid={working_id}"),
+                    },
+                );
+            }
+        } else {
+            {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: symbol.clone(),
+                        decision: "BUY_TIMEOUT_FALLBACK".into(),
+                        reason: format!("cid={working_id}"),
+                    },
+                );
+            }
+
+            if let Err(e) = rest.cancel_order(&symbol, &working_id).await {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: symbol.clone(),
+                        decision: "BUY_CANCEL_ERR".into(),
+                        reason: format!("{e:#}"),
+                    },
+                );
+                warn!("maker cancel_order failed for {symbol}: {e:#}");
+            }
+            {
+                let mut s = app.write().await;
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: symbol.clone(),
+                        decision: "BUY_CANCELED".into(),
+                        reason: format!("cid={working_id}"),
+                    },
+                );
+            }
+
+            let remaining = (qty - exec_qty).max(0.0);
+            if remaining > 0.0 {
+                // Optional fallback to MARKET (configurable) with slippage guard.
+                if !cfg.bot.fallback_to_market {
+                    let mut s = app.write().await;
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            symbol: symbol.clone(),
+                            decision: "BUY_ABORT".into(),
+                            reason: "fallback_to_market=false".into(),
+                        },
+                    );
+                    // remove the pending WORKING position so we don't get stuck in exposure
+                    s.positions.retain(|p| p.list_client_order_id != list_id);
+                    drop(s);
+                    return Ok(());
+                }
+
+                // Slippage guard: abort if current ask moved too far above planned entry.
+                let cur_ask = app
+                    .read()
+                    .await
+                    .markets
+                    .get(&symbol)
+                    .map(|x| x.ask)
+                    .unwrap_or(m.ask);
+                let max_mult = 1.0 + (cfg.bot.max_slippage_bps.max(0.0) / 10_000.0);
+                let max_ask = entry_price * max_mult;
+                if cur_ask > max_ask {
+                    let mut s = app.write().await;
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            symbol: symbol.clone(),
+                            decision: "BUY_ABORT".into(),
+                            reason: format!(
+                                "slippage_guard ask={:.8} > max={:.8} ({} bps)",
+                                cur_ask, max_ask, cfg.bot.max_slippage_bps
+                            ),
+                        },
+                    );
+                    s.positions.retain(|p| p.list_client_order_id != list_id);
+                    drop(s);
+                    return Ok(());
+                }
+
+                let mkt_id = mkid("mkt");
+                effective_working_cid = mkt_id.clone();
+                let _mkt = rest.place_market_buy(&symbol, remaining, &mkt_id).await?;
+                entry_filled_now = true; // market is assumed filled on placement response
+                {
+                    let mut s = app.write().await;
+                    // CRITICAL: update position's working_client_order_id immediately to avoid
+                    // missing executionReport fills that arrive before the final "Finalize state update" section.
+                    for p in s.positions.iter_mut() {
+                        if p.list_client_order_id == list_id {
+                            p.working_client_order_id = mkt_id.clone();
+                            break;
+                        }
+                    }
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            symbol: symbol.clone(),
+                            decision: "BUY_MARKET_PLACED".into(),
+                            reason: format!("qty={remaining:.8} cid={mkt_id}"),
+                        },
+                    );
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            symbol: symbol.clone(),
+                            decision: "BUY_FILLED".into(),
+                            reason: format!("cid={mkt_id}"),
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3) place OCO sell (tp/sl)
+        {
+            let mut s = app.write().await;
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: Utc::now().timestamp_millis(),
+                    symbol: symbol.clone(),
+                    decision: "SELL_OCO_PLACED".into(),
+                    reason: format!("qty={qty:.8} tp={tp_price:.8} sl={sl_stop:.8}"),
+                },
+            );
+        }
+        rest.place_oco_sell(&symbol, qty, tp_price, sl_stop, sl_limit, &list_id)
+            .await?
+    } else {
+        rest.place_otoco(
+            &symbol,
+            &list_id,
+            &working_id,
+            &tp_id,
+            &sl_id,
+            cfg.bot.allow_taker_entry,
+            entry_price,
+            qty,
+            tp_price,
+            sl_stop,
+            sl_limit,
+        )
+        .await?
+    };
+
+    // Finalize state update: link the existing WORKING position with the actual OCO list id (if available).
+    {
+        let mut s = app.write().await;
+        // DO NOT increment trades_today here; we only count real fills from executionReport.
+        let oco = resp.get("orderListId").and_then(|x| x.as_i64());
+        for p in s.positions.iter_mut() {
+            if p.list_client_order_id == list_id {
+                p.working_client_order_id = effective_working_cid.clone();
+                p.tp_client_order_id = tp_id.clone();
+                p.sl_client_order_id = sl_id.clone();
+                if oco.is_some() {
+                    p.oco_list_id = oco;
+                    p.oco_active = true;
+                }
+                if cfg.bot.allow_taker_entry && entry_filled_now {
+                    p.stage = "ENTRY_FILLED".into();
+                }
+                break;
+            }
+        }
+    }
+    push_state(app, btx).await;
+
+    Ok(())
+}
