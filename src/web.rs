@@ -3,13 +3,14 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
+use tower_http::cors::{Any, CorsLayer};
 
 use crate::state::AppState;
 
@@ -375,6 +376,12 @@ pub fn router(
             tx,
             state_cache,
         })
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+                .allow_headers(Any),
+        )
 }
 
 #[derive(Clone)]

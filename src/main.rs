@@ -11,6 +11,7 @@ mod ui;
 mod sessions;
 mod risk;
 mod order_flow;
+mod sim_feed;
 
 use crate::binance_rest::BinanceRest;
 use crate::binance_ws::WsEvent;
@@ -386,9 +387,14 @@ async fn main() -> anyhow::Result<()> {
     st.diagnostics.start_time_utc = start_time_utc.clone();
     st.diagnostics.http_listen_addr = bind_addr.to_string();
     st.diagnostics.instance_id = format!("pid={} start={} addr={}", pid, start_time_utc, bind_addr);
-    // Only pause if user explicitly paused OR API keys are missing.
+    // SIM mode: allow running without Binance API (synthetic market feed)
+    let sim_mode = std::env::var("AURORA_SIM_MODE").unwrap_or_default() == "YES";
+    
+    // Only pause if user explicitly paused OR (API keys are missing AND not in SIM mode).
     // Live env gating should be reflected in runtime.live_allowed*, not by pausing everything.
-    st.runtime.paused = cfg.bot.paused || !api_ready;
+    let should_pause = cfg.bot.paused || (!api_ready && !sim_mode);
+    info!("INIT: sim_mode={} api_ready={} cfg.bot.paused={} => should_pause={}", sim_mode, api_ready, cfg.bot.paused, should_pause);
+    st.runtime.paused = should_pause;
     st.runtime.dry_run = cfg.bot.dry_run;
     st.runtime.live_trading_enabled = cfg.bot.live_trading_enabled;
     st.runtime.live_env_ok = std::env::var("AURORA_LIVE").unwrap_or_default() == "YES";
@@ -1200,6 +1206,136 @@ async fn main() -> anyhow::Result<()> {
                         s.diagnostics.last_user_event_ms = Utc::now().timestamp_millis();
                     }
                 }
+            }
+        });
+    }
+
+    // Simulation feed task (only when AURORA_SIM_MODE=YES)
+    if sim_mode {
+        info!("SIM MODE enabled - starting synthetic market feed");
+        let app = app.clone();
+        let btx = btx.clone();
+        let cfg_sim = cfg.clone();
+        let rules_sim = rules.clone();
+        tokio::spawn(async move {
+            use crate::sim_feed::SimFeed;
+            let mut feed = SimFeed::new();
+            let mut tick_count = 0_u64;
+            
+            // Give initial USDT balance for simulation
+            {
+                let mut s = app.write().await;
+                s.account.usdt_free = 550.0; // Starting capital
+                s.account.balances_free.insert("USDT".to_string(), 550.0);
+            }
+            
+            loop {
+                tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
+                feed.tick_all();
+                tick_count += 1;
+                
+                let now_ms = Utc::now().timestamp_millis();
+                
+                {
+                    let mut s = app.write().await;
+                    s.diagnostics.last_market_tick_ms = now_ms;
+                    s.diagnostics.market_ws_connected = true;
+                    
+                    // Update market state from simulation feed
+                    for (symbol, sim) in &feed.markets {
+                        if let Some(m) = s.markets.get_mut(symbol) {
+                            m.bid = sim.bid;
+                            m.ask = sim.ask;
+                            m.last_price = sim.price;
+                            m.ema = sim.ema;
+                            m.ema_15m = sim.ema_15m;
+                            m.rsi = sim.rsi;
+                            m.vpin = sim.vpin;
+                            m.depth_bid_usdt = sim.depth_bid_usdt;
+                            m.depth_ask_usdt = sim.depth_ask_usdt;
+                            m.buy_usdt_60s = sim.buy_usdt_60s;
+                            m.sell_usdt_60s = sim.sell_usdt_60s;
+                            m.spread_pct = sim.spread_pct();
+                            m.imbalance = sim.imbalance();
+                            m.dev_below_ema_pct = sim.dev_below_ema_pct();
+                            m.indicators_ready = tick_count > 10; // Warmup period
+                            m.seeded_candles = tick_count.min(200) as u32;
+                            m.trend_15m_ok = sim.trend_up;
+                            m.atr_pct = 0.3; // Reasonable ATR for simulation
+                            
+                            // Update regime fields
+                            update_regime_fields(&cfg_sim, m);
+                        }
+                    }
+                    
+                    // Update session state
+                    let session_cfg = crate::sessions::SessionConfig::default();
+                    s.session = crate::sessions::get_current_session(&session_cfg, Utc::now());
+                    
+                    // Update blocked_reason based on current gates
+                    let snap = s.clone();
+                    drop(s);
+                    
+                    // Run strategy decision to update blocked_reason
+                    if tick_count > 10 {
+                        let mut s = app.write().await;
+                        
+                        // Check gates and update blocked_reason
+                        if s.runtime.kill_switch {
+                            s.runtime.blocked_reason = "KILL_SWITCH".into();
+                        } else if s.runtime.paused {
+                            s.runtime.blocked_reason = "PAUSED".into();
+                        } else if !s.session.is_trading_allowed {
+                            s.runtime.blocked_reason = "SESSION_BLOCKED".into();
+                        } else if s.runtime.trades_today >= s.runtime.max_trades_per_day {
+                            s.runtime.blocked_reason = "DAILY_CAP_REACHED".into();
+                        } else {
+                            // Check per-symbol blockers
+                            let mut any_pass = false;
+                            let mut last_blocker = String::new();
+                            for (sym, m) in &s.markets {
+                                if m.spread_pct > cfg_sim.quality.max_spread_pct {
+                                    last_blocker = "SPREAD_BLOCKED".into();
+                                } else if m.vpin > m.vpin_limit {
+                                    last_blocker = "VPIN".into();
+                                } else if m.rsi > cfg_sim.strategy.rsi_buy {
+                                    last_blocker = "RSI".into();
+                                } else if m.dev_below_ema_pct < cfg_sim.strategy.min_deviation_pct * 100.0 {
+                                    last_blocker = "DEV_LT_THR".into();
+                                } else if !m.trend_15m_ok && cfg_sim.strategy.trend_15m_enabled {
+                                    last_blocker = "TREND15M_BLOCK".into();
+                                } else {
+                                    any_pass = true;
+                                }
+                            }
+                            s.runtime.blocked_reason = if any_pass { String::new() } else { last_blocker };
+                        }
+                        
+                        // Record blocker stats
+                        let blocker = if s.runtime.blocked_reason.is_empty() {
+                            "PASS".to_string()
+                        } else {
+                            s.runtime.blocked_reason.clone()
+                        };
+                        let minute = now_ms / 60_000;
+                        let bucket = s.diagnostics._blocker_buckets_by_minute.entry(minute).or_default();
+                        *bucket.entry(blocker).or_insert(0) += 1;
+                        
+                        // Aggregate last 60 minutes
+                        let cutoff = minute - 60;
+                        s.diagnostics._blocker_buckets_by_minute.retain(|k, _| *k > cutoff);
+                        let mut agg: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+                        for (_, b) in &s.diagnostics._blocker_buckets_by_minute {
+                            for (k, v) in b {
+                                *agg.entry(k.clone()).or_insert(0) += v;
+                            }
+                        }
+                        s.diagnostics.blocker_counts_60m = agg;
+                    }
+                }
+                
+                // Push state to UI
+                push_state(&app, &btx).await;
             }
         });
     }
@@ -2065,9 +2201,9 @@ async fn panic_once(
         let mut s = app.write().await;
         if !s.panic_queue.is_empty() {
             reqs.append(&mut s.panic_queue);
+            // Only pause during actual panic runs, not on every check.
+            s.runtime.paused = true;
         }
-        // Always keep trading paused during panic runs.
-        s.runtime.paused = true;
     }
     if reqs.is_empty() {
         return Ok(());
