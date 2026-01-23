@@ -319,7 +319,28 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cfg = load_config("config.toml")?;
+    let mut cfg = load_config("config.toml")?;
+
+    // =========================================================================
+    // DRY_RUN ENV OVERRIDE: Allow LIVE mode via env var without editing config.toml
+    // This keeps main branch safe (dry_run=true) while allowing LIVE via env vars only.
+    // =========================================================================
+    let dry_run_env = std::env::var("DRY_RUN").ok();
+    if let Some(ref val) = dry_run_env {
+        match val.to_lowercase().as_str() {
+            "false" | "0" | "no" => {
+                info!("DRY_RUN env override: false (LIVE mode enabled via env)");
+                cfg.bot.dry_run = false;
+            }
+            "true" | "1" | "yes" => {
+                info!("DRY_RUN env override: true (simulation mode)");
+                cfg.bot.dry_run = true;
+            }
+            _ => {
+                warn!("DRY_RUN env var has invalid value '{}', ignoring (using config.toml)", val);
+            }
+        }
+    }
 
     // =========================================================================
     // LIVE ACCOUNT HARDENING: Validate endpoints and perform reality checks

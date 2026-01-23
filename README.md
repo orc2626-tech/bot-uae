@@ -309,17 +309,19 @@ max_vpin = 0.65
 
 Before enabling LIVE trading, complete this checklist:
 
-1. **Set `dry_run = false`** in `config.toml`
-2. **Set environment variables:**
+1. **Set environment variables:**
    ```powershell
    $env:BINANCE_API_KEY = "your_key"
    $env:BINANCE_API_SECRET = "your_secret"
    $env:AURORA_LIVE_OK = "YES"
    $env:AURORA_LIVE = "YES"
    ```
-3. **Run connectivity check:** `cargo run -- --check-binance`
-4. **Run LIVE runbook:** `.\RUNBOOK_WINDOWS_LIVE.ps1`
-5. **Type `CONFIRM LIVE`** when prompted
+2. **Run connectivity check:** `cargo run -- --check-binance`
+3. **Run LIVE runbook:** `.\RUNBOOK_WINDOWS_LIVE.ps1`
+4. **Type `CONFIRM LIVE`** when prompted
+5. **Verify dashboard shows:** `dry_run: false` and `live_allowed: true`
+
+**Note:** config.toml keeps `dry_run = true` by default for safety. The RUNBOOK sets `DRY_RUN=false` via environment variable to enable LIVE mode without editing config files.
 
 The system will validate: no testnet URLs, API keys valid, account has trading permission, SPOT account type, and symbols are tradeable.
 
