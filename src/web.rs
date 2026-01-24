@@ -366,26 +366,6 @@ pub fn router(
                 }
             }),
         )
-        // Operator control: trigger reconcile on-demand
-        .route(
-            "/api/control/reconcile",
-            post({
-                let st = StateWrap {
-                    app: app.clone(),
-                    tx: tx.clone(),
-                    state_cache: state_cache.clone(),
-                };
-                move || {
-                    let st = st.clone();
-                    async move {
-                        // Set a flag to trigger reconcile on next heartbeat cycle
-                        st.app.write().await.runtime.reconcile_requested = true;
-                        publish_state_now(&st).await;
-                        (axum::http::StatusCode::OK, "reconcile_requested").into_response()
-                    }
-                }
-            }),
-        )
         // Operator control: force close a position (requires double-confirm via confirm=true)
         .route(
             "/api/control/force_close_market",
@@ -486,4 +466,27 @@ async fn api_state(State(st): State<StateWrap>) -> Response {
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use std::sync::Arc;
+    use tokio::sync::{broadcast, RwLock};
+
+    /// Test that the router can be constructed without panicking.
+    /// This catches duplicate route registration errors at compile/test time.
+    #[tokio::test]
+    async fn test_router_construction_no_panic() {
+        let app = Arc::new(RwLock::new(AppState::default()));
+        let (tx, _rx) = broadcast::channel::<String>(16);
+        let state_cache = Arc::new(RwLock::new(String::new()));
+        
+        // This will panic if there are duplicate routes
+        let _router = router(app, tx, state_cache);
+        
+        // If we get here, no panic occurred
+        assert!(true, "Router constructed successfully without duplicate route panic");
+    }
 }
