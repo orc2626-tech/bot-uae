@@ -89,9 +89,9 @@ if not "%AURORA_LIVE%"=="YES" (
     echo   [OK] AURORA_LIVE=YES
 )
 
-if %MISSING_GATES% GTR 0 (
+if !MISSING_GATES! GTR 0 (
     echo.
-    echo   [FAIL] %MISSING_GATES% gate(s) missing. Cannot proceed with LIVE trading.
+    echo   [FAIL] !MISSING_GATES! gate[s] missing. Cannot proceed with LIVE trading.
     echo.
     echo   Set the required environment variables:
     echo.
