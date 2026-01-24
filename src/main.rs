@@ -1491,9 +1491,8 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Compose routers: modern UI + APIs + WS
+    // Compose routers: APIs + WS + static files
     let api_router = web::router(app.clone(), btx.clone(), state_cache.clone())
-        .merge(crate::ui::router())
         .route(
             "/api/events",
             axum::routing::get({
@@ -1508,8 +1507,35 @@ async fn main() -> anyhow::Result<()> {
             }),
         );
 
+    // Serve dashboard_v2/dist if it exists, otherwise fall back to legacy UI
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    
+    // Try multiple paths for dashboard_v2/dist
+    let dashboard_paths = [
+        std::env::current_dir().unwrap_or_default().join("dashboard_v2/dist"),
+        exe_dir.join("dashboard_v2/dist"),
+        exe_dir.join("../dashboard_v2/dist"),
+    ];
+    
+    let dashboard_dist = dashboard_paths.iter().find(|p| p.join("index.html").exists());
+    
+    let final_router = if let Some(dist_path) = dashboard_dist {
+        info!("Serving dashboard_v2 from: {}", dist_path.display());
+        use tower_http::services::ServeDir;
+        api_router.fallback_service(
+            ServeDir::new(dist_path)
+                .append_index_html_on_directories(true)
+        )
+    } else {
+        info!("dashboard_v2/dist not found, using legacy UI. Run 'npm run build' in dashboard_v2/ to enable modern UI.");
+        api_router.merge(crate::ui::router())
+    };
+
     info!("HTTP listening on {}", bind_addr);
-    axum::serve(listener, api_router.into_make_service()).await?;
+    axum::serve(listener, final_router.into_make_service()).await?;
 
     Ok(())
 }
