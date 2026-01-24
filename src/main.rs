@@ -1191,6 +1191,84 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // =========================================================================
+    // WS WATCHDOG TASK: Detect user-stream WS disconnection and switch to REST_FALLBACK mode
+    // =========================================================================
+    {
+        let app_ws = app.clone();
+        let btx_ws = btx.clone();
+        let ws_timeout_secs = cfg.bot.ws_watchdog_timeout_secs;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let now = Utc::now().timestamp_millis();
+                let (last_ws_event_ms, current_mode) = {
+                    let s = app_ws.read().await;
+                    (s.diagnostics.last_ws_user_event_ms, s.diagnostics.ws_mode.clone())
+                };
+
+                let age_secs = if last_ws_event_ms > 0 {
+                    (now - last_ws_event_ms) / 1000
+                } else {
+                    0
+                };
+
+                // If WS events are stale for longer than timeout, switch to REST_FALLBACK
+                if age_secs > ws_timeout_secs as i64 && current_mode == "WS" {
+                    let mut s = app_ws.write().await;
+                    s.diagnostics.ws_mode = "REST_FALLBACK".to_string();
+                    s.diagnostics.ws_user_connected = false;
+                    warn!(
+                        "WS watchdog: no user-stream events for {}s (timeout={}s), switching to REST_FALLBACK mode",
+                        age_secs, ws_timeout_secs
+                    );
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: now,
+                            symbol: "*".into(),
+                            decision: "WS_FALLBACK".into(),
+                            reason: format!("no user-stream events for {}s, degraded to REST reconciliation", age_secs),
+                        },
+                    );
+                    drop(s);
+                    push_state(&app_ws, &btx_ws).await;
+                }
+            }
+        });
+    }
+
+    // =========================================================================
+    // FORCED UNSTUCK EXIT TASK: Force-close positions stuck in CLOSING state > max_close_wait_secs
+    // =========================================================================
+    if let Some(rest_unstuck) = rest.clone() {
+        let app_unstuck = app.clone();
+        let btx_unstuck = btx.clone();
+        let cfg_unstuck = cfg.clone();
+        let rules_unstuck = rules.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let _ = force_unstuck_once(&cfg_unstuck, &app_unstuck, &btx_unstuck, &rest_unstuck, &rules_unstuck).await;
+            }
+        });
+    }
+
+    // =========================================================================
+    // POSITION STATE UPDATE TASK: Update per-symbol position_states in diagnostics
+    // =========================================================================
+    {
+        let app_ps = app.clone();
+        let btx_ps = btx.clone();
+        let cfg_ps = cfg.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                update_position_states(&cfg_ps, &app_ps, &btx_ps).await;
+            }
+        });
+    }
+
     // Main event loop
     {
         let cfg = cfg.clone();
@@ -1602,6 +1680,18 @@ async fn reconcile_once(
         }
     }
 
+    // Update reconcile_last_ok_ms to indicate successful reconciliation
+    {
+        let mut s = app.write().await;
+        s.diagnostics.reconcile_last_ok_ms = now;
+        s.diagnostics.reconcile_last_error.clear();
+        
+        // Clear blocked_reason if no positions remain (bot can trade again)
+        if s.positions.is_empty() && s.runtime.blocked_reason.starts_with("FORCE_CLOSE") {
+            s.runtime.blocked_reason.clear();
+        }
+    }
+
     push_state(app, btx).await;
     Ok(())
 }
@@ -1810,6 +1900,12 @@ async fn adopt_once(
                 entry_counted: true,
                 note: "adopted: pending OCO".into(),
                 last_oco_attempt_ms: 0,
+                // Unstuck tracking fields
+                closing_started_ms: 0,
+                exit_attempts: 0,
+                last_exit_action: String::new(),
+                last_exit_error: String::new(),
+                force_closed: false,
             });
             push_decision_log(
                 &mut s.diagnostics,
@@ -2603,6 +2699,272 @@ fn record_blocker_symbol(
     }
     diag.blocker_counts_60m_by_symbol = by_symbol;
     diag.blocker_counts_60m = global;
+}
+
+// =============================================================================
+// FORCED UNSTUCK EXIT: Force-close positions stuck in CLOSING state > max_close_wait_secs
+// =============================================================================
+async fn force_unstuck_once(
+    cfg: &crate::config::Config,
+    app: &Arc<RwLock<AppState>>,
+    btx: &broadcast::Sender<String>,
+    rest: &crate::binance_rest::BinanceRest,
+    rules: &Arc<HashMap<String, SymbolRules>>,
+) -> anyhow::Result<()> {
+    let now = Utc::now().timestamp_millis();
+    let max_close_wait_ms = (cfg.bot.max_close_wait_secs * 1000) as i64;
+    let force_mode = cfg.bot.force_close_mode.clone();
+
+    // Check if LIVE trading is allowed (don't force-close in DRY_RUN)
+    let (live_allowed, dry_run) = {
+        let s = app.read().await;
+        (s.runtime.live_allowed, s.runtime.dry_run)
+    };
+
+    if dry_run || !live_allowed {
+        return Ok(());
+    }
+
+    // Find positions that are stuck in CLOSING state
+    let snap = app.read().await.clone();
+    let mut stuck_positions: Vec<(String, f64, String, i64)> = Vec::new();
+
+    for p in &snap.positions {
+        // Check if position is in a closing state (CLOSING_TIME or has time_exit_client_order_id)
+        let is_closing = p.stage == "CLOSING_TIME" 
+            || p.closing_started_ms > 0 
+            || p.time_exit_client_order_id.is_some();
+
+        if !is_closing {
+            continue;
+        }
+
+        // Calculate how long it's been closing
+        let closing_started = if p.closing_started_ms > 0 {
+            p.closing_started_ms
+        } else if p.time_exit_client_order_id.is_some() {
+            // Estimate from opened_at_ms + max_hold_minutes
+            p.opened_at_ms + (cfg.bot.max_hold_minutes as i64 * 60 * 1000)
+        } else {
+            now
+        };
+
+        let closing_duration_ms = now - closing_started;
+
+        if closing_duration_ms > max_close_wait_ms {
+            stuck_positions.push((
+                p.symbol.clone(),
+                p.qty,
+                p.list_client_order_id.clone(),
+                closing_duration_ms,
+            ));
+        }
+    }
+    drop(snap);
+
+    // Force-close stuck positions
+    for (symbol, qty, list_id, duration_ms) in stuck_positions {
+        warn!(
+            "FORCE_UNSTUCK: {} stuck in CLOSING for {}s (max={}s), forcing exit",
+            symbol,
+            duration_ms / 1000,
+            cfg.bot.max_close_wait_secs
+        );
+
+        // 1) Cancel all open orders for this symbol
+        if let Ok(open_orders) = rest.get_open_orders(&symbol).await {
+            if let Some(arr) = open_orders.as_array() {
+                for o in arr {
+                    if let Some(cid) = o.get("clientOrderId").and_then(|x| x.as_str()) {
+                        let _ = rest.cancel_order(&symbol, cid).await;
+                    }
+                }
+            }
+        }
+
+        // 2) Get current balance to determine actual qty to sell
+        let actual_qty = {
+            let base = base_asset_from_symbol(&symbol);
+            if let Ok(acc) = rest.get_account().await {
+                let balances = acc.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                let mut free = 0.0;
+                for b in balances {
+                    let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
+                    if a == base {
+                        free = parse_f64_str(&b, "free");
+                        break;
+                    }
+                }
+                free
+            } else {
+                qty
+            }
+        };
+
+        // 3) Round qty to step size
+        let step = rules.get(&symbol).map(|r| r.step_size).unwrap_or(1e-8);
+        let rounded_qty = (actual_qty / step).floor() * step;
+
+        if rounded_qty <= 0.0 {
+            // No balance to sell, just clear the position internally
+            let mut s = app.write().await;
+            s.positions.retain(|p| p.list_client_order_id != list_id);
+            s.diagnostics.force_close_count += 1;
+            s.runtime.blocked_reason = "".to_string();
+            push_decision_log(
+                &mut s.diagnostics,
+                DecisionEntry {
+                    ts_ms: now,
+                    symbol: symbol.clone(),
+                    decision: "FORCE_UNSTUCK_CLEARED".into(),
+                    reason: format!("no balance to sell, cleared internally after {}s stuck", duration_ms / 1000),
+                },
+            );
+            drop(s);
+            push_state(app, btx).await;
+            continue;
+        }
+
+        // 4) Force close with MARKET or IOC
+        let force_cid = format!("FORCE_{}", uuid::Uuid::new_v4().to_string().replace("-", "")[..16].to_string());
+        let result = if force_mode == "IOC" {
+            rest.place_limit_sell_ioc(&symbol, rounded_qty, 0.0, &force_cid).await
+        } else {
+            rest.place_market_sell(&symbol, rounded_qty, &force_cid).await
+        };
+
+        match result {
+            Ok(_) => {
+                let mut s = app.write().await;
+                // Update position with force-close info
+                for p in s.positions.iter_mut() {
+                    if p.list_client_order_id == list_id {
+                        p.force_closed = true;
+                        p.exit_attempts += 1;
+                        p.last_exit_action = format!("FORCE_CLOSE_{}", force_mode);
+                        p.last_exit_error.clear();
+                        break;
+                    }
+                }
+                s.diagnostics.force_close_count += 1;
+                s.runtime.blocked_reason = "FORCE_CLOSE_TIMEOUT".to_string();
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: now,
+                        symbol: symbol.clone(),
+                        decision: format!("FORCE_UNSTUCK_{}", force_mode),
+                        reason: format!("forced {} sell qty={:.8} after {}s stuck", force_mode, rounded_qty, duration_ms / 1000),
+                    },
+                );
+                drop(s);
+                push_state(app, btx).await;
+            }
+            Err(e) => {
+                let mut s = app.write().await;
+                for p in s.positions.iter_mut() {
+                    if p.list_client_order_id == list_id {
+                        p.exit_attempts += 1;
+                        p.last_exit_error = format!("{e:#}");
+                        break;
+                    }
+                }
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: now,
+                        symbol: symbol.clone(),
+                        decision: "FORCE_UNSTUCK_ERR".into(),
+                        reason: format!("{e:#}"),
+                    },
+                );
+                drop(s);
+                push_state(app, btx).await;
+                warn!("FORCE_UNSTUCK failed for {}: {e:#}", symbol);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// =============================================================================
+// POSITION STATE UPDATE: Update per-symbol position_states in diagnostics
+// =============================================================================
+async fn update_position_states(
+    cfg: &crate::config::Config,
+    app: &Arc<RwLock<AppState>>,
+    btx: &broadcast::Sender<String>,
+) {
+    let now = Utc::now().timestamp_millis();
+    let symbols = cfg.bot.symbols.clone();
+
+    let mut s = app.write().await;
+
+    // Build position state map for all configured symbols
+    let mut states: HashMap<String, crate::state::PositionStateInfo> = HashMap::new();
+
+    for sym in &symbols {
+        // Find position for this symbol
+        let pos = s.positions.iter().find(|p| &p.symbol == sym);
+
+        let state_info = if let Some(p) = pos {
+            let age_ms = now - p.opened_at_ms;
+            let is_closing = p.stage == "CLOSING_TIME" 
+                || p.closing_started_ms > 0 
+                || p.time_exit_client_order_id.is_some();
+
+            let state = if is_closing {
+                "CLOSING"
+            } else if p.stage == "ENTRY_FILLED" || p.stage == "WORKING" {
+                "OPEN"
+            } else if p.stage.starts_with("CLOSED") {
+                "CLOSED"
+            } else {
+                "OPEN"
+            };
+
+            let closing_duration_ms = if is_closing && p.closing_started_ms > 0 {
+                now - p.closing_started_ms
+            } else if is_closing && p.time_exit_client_order_id.is_some() {
+                // Estimate
+                let est_start = p.opened_at_ms + (cfg.bot.max_hold_minutes as i64 * 60 * 1000);
+                (now - est_start).max(0)
+            } else {
+                0
+            };
+
+            crate::state::PositionStateInfo {
+                state: state.to_string(),
+                age_ms,
+                exit_attempts: p.exit_attempts,
+                last_action: p.last_exit_action.clone(),
+                last_error: p.last_exit_error.clone(),
+                last_state_change_ms: p.opened_at_ms,
+                closing_duration_ms,
+            }
+        } else {
+            crate::state::PositionStateInfo {
+                state: "NONE".to_string(),
+                age_ms: 0,
+                exit_attempts: 0,
+                last_action: String::new(),
+                last_error: String::new(),
+                last_state_change_ms: 0,
+                closing_duration_ms: 0,
+            }
+        };
+
+        states.insert(sym.clone(), state_info);
+    }
+
+    s.diagnostics.position_states = states;
+
+    // Update reconcile_last_ok_ms if we have recent reconciliation
+    // (This is updated in reconcile_once, but we ensure it's exposed)
+
+    drop(s);
+    push_state(app, btx).await;
 }
 
 async fn handle_market(
@@ -4297,9 +4659,18 @@ async fn handle_user(
     // Binance WS-API user stream often wraps payload in { ... , "event": {...} }.
     // We support both shapes.
     let data = v.get("event").cloned().unwrap_or(v);
+    let now = Utc::now().timestamp_millis();
     {
         let mut s = app.write().await;
-        s.diagnostics.last_user_event_ms = Utc::now().timestamp_millis();
+        s.diagnostics.last_user_event_ms = now;
+        // Update WS watchdog fields
+        s.diagnostics.ws_user_connected = true;
+        s.diagnostics.last_ws_user_event_ms = now;
+        // If we were in REST_FALLBACK mode, switch back to WS mode
+        if s.diagnostics.ws_mode == "REST_FALLBACK" {
+            info!("WS watchdog: user-stream reconnected, switching from REST_FALLBACK to WS mode");
+            s.diagnostics.ws_mode = "WS".to_string();
+        }
     }
 
     // Update balances if outboundAccountPosition arrives
@@ -5237,6 +5608,12 @@ async fn try_trade(
                 entry_counted: false,
                 note: String::new(),
                 last_oco_attempt_ms: 0,
+                // Unstuck tracking fields
+                closing_started_ms: 0,
+                exit_attempts: 0,
+                last_exit_action: String::new(),
+                last_exit_error: String::new(),
+                force_closed: false,
             });
         }
         if let Some(mm) = s.markets.get_mut(&symbol) {

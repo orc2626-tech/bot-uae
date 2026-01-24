@@ -131,6 +131,30 @@ pub struct BotCfg {
     /// Minimum hold time in minutes (default 5, unless SL hit).
     #[serde(default = "default_min_hold_minutes")]
     pub min_hold_minutes: u32,
+
+    // =========================================================================
+    // UNSTUCK / RECONCILIATION / WS WATCHDOG CONFIG
+    // =========================================================================
+
+    /// Reconciliation interval in seconds (default 15). REST source-of-truth polling.
+    #[serde(default = "default_reconcile_interval_secs")]
+    pub reconcile_interval_secs: u64,
+
+    /// Maximum seconds to wait for a position in CLOSING state before force-closing (default 60).
+    #[serde(default = "default_max_close_wait_secs")]
+    pub max_close_wait_secs: u64,
+
+    /// Force close mode: "MARKET" or "IOC" (default "MARKET").
+    #[serde(default = "default_force_close_mode")]
+    pub force_close_mode: String,
+
+    /// WS watchdog timeout in seconds. If no user-stream events for this long, switch to REST_FALLBACK (default 30).
+    #[serde(default = "default_ws_watchdog_timeout_secs")]
+    pub ws_watchdog_timeout_secs: u64,
+
+    /// Enable auto-import of holdings detected on exchange but missing internally (default true).
+    #[serde(default = "default_auto_import_holdings")]
+    pub auto_import_holdings: bool,
 }
 
 fn default_dry_run() -> bool {
@@ -185,6 +209,34 @@ fn default_trend_15m_buffer_pct() -> f64 {
 
 fn default_ema_pullback_band_pct() -> f64 {
     0.30
+}
+
+fn default_reconcile_interval_secs() -> u64 {
+    15
+}
+
+fn default_max_close_wait_secs() -> u64 {
+    60
+}
+
+fn default_force_close_mode() -> String {
+    "MARKET".to_string()
+}
+
+fn default_ws_watchdog_timeout_secs() -> u64 {
+    30
+}
+
+fn default_auto_import_holdings() -> bool {
+    true
+}
+
+fn default_max_trades_per_symbol() -> u32 {
+    4
+}
+
+fn default_min_hold_minutes() -> u32 {
+    5
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -507,10 +559,6 @@ fn default_max_consecutive_losses() -> u32 { 3 }
 fn default_circuit_breaker_duration_mins() -> u64 { 60 }
 fn default_max_drawdown_pct() -> f64 { 5.0 }
 fn default_max_exposure_pct() -> f64 { 30.0 }
-
-// Trade activity control defaults
-fn default_max_trades_per_symbol() -> u32 { 4 }
-fn default_min_hold_minutes() -> u32 { 5 }
 
 pub fn load_config(path: &str) -> anyhow::Result<Config> {
     let raw = std::fs::read_to_string(path)?;
