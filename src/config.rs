@@ -155,6 +155,10 @@ pub struct BotCfg {
     /// Enable auto-import of holdings detected on exchange but missing internally (default true).
     #[serde(default = "default_auto_import_holdings")]
     pub auto_import_holdings: bool,
+
+    /// Market data staleness threshold in milliseconds. Block entries if last tick age > this value (default 10000 = 10s).
+    #[serde(default = "default_market_data_stale_ms")]
+    pub market_data_stale_ms: i64,
 }
 
 fn default_dry_run() -> bool {
@@ -229,6 +233,10 @@ fn default_ws_watchdog_timeout_secs() -> u64 {
 
 fn default_auto_import_holdings() -> bool {
     true
+}
+
+fn default_market_data_stale_ms() -> i64 {
+    10_000 // 10 seconds
 }
 
 fn default_max_trades_per_symbol() -> u32 {

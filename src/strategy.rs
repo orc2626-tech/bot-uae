@@ -282,8 +282,8 @@ pub fn decide_with_gates_extended(
         return Decision::NoTrade { reason: "PAUSED".into() };
     }
     
-    // 2. Market data staleness gate (block if WS disconnected or data stale >10s)
-    let max_stale_ms = 10_000; // 10 seconds
+    // 2. Market data staleness gate (block if WS disconnected or data stale > configured threshold)
+    let max_stale_ms = cfg.bot.market_data_stale_ms;
     if let Err(reason) = check_market_data_gate(market_ws_connected, last_market_tick_ms, now_ms, max_stale_ms) {
         return Decision::NoTrade { reason };
     }
