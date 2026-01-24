@@ -67,6 +67,13 @@ struct PanicPatch {
     include_manual: Option<bool>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct ForceClosePatch {
+    symbol: String,
+    /// Must be true to confirm the force close (double-confirm safety).
+    confirm: Option<bool>,
+}
+
 pub fn router(
     app: Arc<RwLock<AppState>>,
     tx: broadcast::Sender<String>,
@@ -355,6 +362,56 @@ pub fn router(
                         st.app.write().await.runtime.kill_switch = true;
                         publish_state_now(&st).await;
                         (axum::http::StatusCode::OK, "kill_switch_on").into_response()
+                    }
+                }
+            }),
+        )
+        // Operator control: trigger reconcile on-demand
+        .route(
+            "/api/control/reconcile",
+            post({
+                let st = StateWrap {
+                    app: app.clone(),
+                    tx: tx.clone(),
+                    state_cache: state_cache.clone(),
+                };
+                move || {
+                    let st = st.clone();
+                    async move {
+                        // Set a flag to trigger reconcile on next heartbeat cycle
+                        st.app.write().await.runtime.reconcile_requested = true;
+                        publish_state_now(&st).await;
+                        (axum::http::StatusCode::OK, "reconcile_requested").into_response()
+                    }
+                }
+            }),
+        )
+        // Operator control: force close a position (requires double-confirm via confirm=true)
+        .route(
+            "/api/control/force_close_market",
+            post({
+                let st = StateWrap {
+                    app: app.clone(),
+                    tx: tx.clone(),
+                    state_cache: state_cache.clone(),
+                };
+                move |Json(patch): Json<ForceClosePatch>| {
+                    let st = st.clone();
+                    async move {
+                        // Require explicit confirmation
+                        if !patch.confirm.unwrap_or(false) {
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                "force_close requires confirm=true",
+                            )
+                                .into_response();
+                        }
+                        // Queue the force close request
+                        let mut s = st.app.write().await;
+                        s.runtime.force_close_symbol = Some(patch.symbol.clone());
+                        drop(s);
+                        publish_state_now(&st).await;
+                        (axum::http::StatusCode::OK, format!("force_close_queued:{}", patch.symbol)).into_response()
                     }
                 }
             }),

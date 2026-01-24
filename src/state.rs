@@ -74,6 +74,60 @@ pub struct Diagnostics {
     /// Used for percentile gates (e.g. P85) to avoid "normal downtrend noise" entries.
     #[serde(skip, default)]
     pub _dev15m_samples: HashMap<String, Vec<f64>>,
+
+    // =========================================================================
+    // WS WATCHDOG + RECONCILIATION STATE
+    // =========================================================================
+
+    /// User-stream WS connection status (Binance user data stream).
+    #[serde(default)]
+    pub ws_user_connected: bool,
+
+    /// Last user-stream WS event timestamp (ms since epoch).
+    #[serde(default)]
+    pub last_ws_user_event_ms: i64,
+
+    /// WS mode: "WS" (normal) or "REST_FALLBACK" (degraded, WS unavailable).
+    #[serde(default = "default_ws_mode")]
+    pub ws_mode: String,
+
+    /// Last successful reconciliation timestamp (ms since epoch).
+    #[serde(default)]
+    pub reconcile_last_ok_ms: i64,
+
+    /// Last reconciliation error (if any).
+    #[serde(default)]
+    pub reconcile_last_error: String,
+
+    /// Number of forced unstuck exits triggered in this session.
+    #[serde(default)]
+    pub force_close_count: u64,
+
+    /// Per-symbol position state summary for UI clarity.
+    #[serde(default)]
+    pub position_states: HashMap<String, PositionStateInfo>,
+}
+
+fn default_ws_mode() -> String {
+    "WS".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PositionStateInfo {
+    /// Position state: "NONE", "OPEN", "CLOSING", "CLOSED"
+    pub state: String,
+    /// Age of position in milliseconds (0 if NONE).
+    pub age_ms: i64,
+    /// Number of exit attempts for this position.
+    pub exit_attempts: u32,
+    /// Last action taken on this position.
+    pub last_action: String,
+    /// Last error encountered (if any).
+    pub last_error: String,
+    /// Timestamp of last state change (ms since epoch).
+    pub last_state_change_ms: i64,
+    /// If in CLOSING state, how long it's been closing (ms).
+    pub closing_duration_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -244,6 +298,30 @@ pub struct Position {
     /// Throttle for OCO backfill attempts (ms since epoch). Prevents repeated REST calls/spam.
     #[serde(default)]
     pub last_oco_attempt_ms: i64,
+
+    // =========================================================================
+    // UNSTUCK / CLOSING STATE TRACKING
+    // =========================================================================
+
+    /// When the position entered CLOSING state (ms since epoch). 0 if not closing.
+    #[serde(default)]
+    pub closing_started_ms: i64,
+
+    /// Number of exit attempts for this position (incremented on each close/force-close attempt).
+    #[serde(default)]
+    pub exit_attempts: u32,
+
+    /// Last exit action taken (e.g., "OCO_PLACED", "TIME_EXIT", "FORCE_CLOSE_MARKET").
+    #[serde(default)]
+    pub last_exit_action: String,
+
+    /// Last exit error encountered (if any).
+    #[serde(default)]
+    pub last_exit_error: String,
+
+    /// Whether this position was force-closed due to timeout.
+    #[serde(default)]
+    pub force_closed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +438,13 @@ pub struct BotRuntime {
     #[serde(default)]
     pub configured_symbols: Vec<String>,
 
+    // Operator control: request reconcile on-demand (set via /api/control/reconcile).
+    #[serde(default)]
+    pub reconcile_requested: bool,
+
+    // Operator control: request force close for a specific symbol (set via /api/control/force_close_market).
+    #[serde(default)]
+    pub force_close_symbol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

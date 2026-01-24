@@ -436,7 +436,18 @@ impl BinanceRest {
         .await
     }
 
-    pub async fn get_order(&self, symbol: &str, client_id: &str) -> anyhow::Result<serde_json::Value> {
+    pub async fn get_order(&self, symbol: &str, order_id: i64) -> anyhow::Result<serde_json::Value> {
+        self.get_signed(
+            "/api/v3/order",
+            vec![
+                ("symbol".into(), symbol.into()),
+                ("orderId".into(), order_id.to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn get_order_by_client_id(&self, symbol: &str, client_id: &str) -> anyhow::Result<serde_json::Value> {
         self.get_signed(
             "/api/v3/order",
             vec![
@@ -479,6 +490,30 @@ impl BinanceRest {
                 ("side".into(), "SELL".into()),
                 ("type".into(), "MARKET".into()),
                 ("quantity".into(), format!("{:.8}", qty)),
+                ("newClientOrderId".into(), client_id.into()),
+            ],
+        )
+        .await
+    }
+
+    /// Place a LIMIT SELL order with IOC (Immediate-Or-Cancel) time-in-force.
+    /// Used for forced unstuck exits when MARKET is not preferred.
+    pub async fn place_limit_sell_ioc(
+        &self,
+        symbol: &str,
+        qty: f64,
+        price: f64,
+        client_id: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.post_signed(
+            "/api/v3/order",
+            vec![
+                ("symbol".into(), symbol.into()),
+                ("side".into(), "SELL".into()),
+                ("type".into(), "LIMIT".into()),
+                ("timeInForce".into(), "IOC".into()),
+                ("quantity".into(), format!("{:.8}", qty)),
+                ("price".into(), format!("{:.8}", price)),
                 ("newClientOrderId".into(), client_id.into()),
             ],
         )
