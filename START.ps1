@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    AURORA Spot Nexus - One-command startup script for Windows.
+    AURORA Spot Nexus - Professional One-Click Startup (Windows)
     
 .DESCRIPTION
-    Starts both the Rust backend and React dashboard with a single command.
-    Supports DRY_RUN (safe testing) and LIVE (real trading) modes.
+    Starts both the Rust backend and React dashboard with a single click.
+    Features: Health checks, auto-browser, progress indicators, clean shutdown.
     
 .PARAMETER Mode
     "dry" (default) - Safe testing mode, no real orders
@@ -12,7 +12,6 @@
     
 .EXAMPLE
     .\START.ps1
-    .\START.ps1 -Mode dry
     .\START.ps1 -Mode live
 #>
 
@@ -21,202 +20,319 @@ param(
     [string]$Mode = "dry"
 )
 
-# Use $PSScriptRoot for reliable path detection (works with spaces in path)
+# ============================================================
+# CONFIGURATION
+# ============================================================
+$BACKEND_PORT = 8080
+$DASHBOARD_PORT = 5173
+$HEALTH_CHECK_TIMEOUT = 60  # seconds
+$HEALTH_CHECK_INTERVAL = 2  # seconds
+
+# Use $PSScriptRoot for reliable path detection (works with spaces)
 $RepoRoot = $PSScriptRoot
 if (-not $RepoRoot) {
     $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Definition
 }
 
-Write-Host ""
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  AURORA Spot Nexus - One-Command Start" -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host ""
-Write-Host "Repo Root: $RepoRoot"
-Write-Host "Mode:      $Mode"
+# PID file for clean shutdown
+$PID_FILE = Join-Path $RepoRoot ".aurora_pids"
+
+# ============================================================
+# HELPER FUNCTIONS
+# ============================================================
+
+function Write-Banner {
+    param([string]$Text, [string]$Color = "Cyan")
+    $line = "=" * 60
+    Write-Host ""
+    Write-Host $line -ForegroundColor $Color
+    Write-Host "  $Text" -ForegroundColor $Color
+    Write-Host $line -ForegroundColor $Color
+    Write-Host ""
+}
+
+function Write-Step {
+    param([int]$Num, [int]$Total, [string]$Text)
+    Write-Host "[$Num/$Total] $Text" -ForegroundColor Yellow
+}
+
+function Write-Success {
+    param([string]$Text)
+    Write-Host "  [OK] $Text" -ForegroundColor Green
+}
+
+function Write-Fail {
+    param([string]$Text)
+    Write-Host "  [FAIL] $Text" -ForegroundColor Red
+}
+
+function Write-Info {
+    param([string]$Text)
+    Write-Host "  $Text" -ForegroundColor Gray
+}
+
+function Test-Port {
+    param([int]$Port)
+    try {
+        $connection = New-Object System.Net.Sockets.TcpClient
+        $connection.Connect("127.0.0.1", $Port)
+        $connection.Close()
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Wait-ForBackend {
+    param([int]$TimeoutSec = 60)
+    $elapsed = 0
+    Write-Host "  Waiting for backend to be ready..." -ForegroundColor Gray -NoNewline
+    while ($elapsed -lt $TimeoutSec) {
+        try {
+            $response = Invoke-WebRequest -Uri "http://localhost:$BACKEND_PORT/api/state" -TimeoutSec 2 -UseBasicParsing -ErrorAction SilentlyContinue
+            if ($response.StatusCode -eq 200) {
+                Write-Host " Ready!" -ForegroundColor Green
+                return $true
+            }
+        } catch {
+            # Not ready yet
+        }
+        Write-Host "." -NoNewline -ForegroundColor Gray
+        Start-Sleep -Seconds $HEALTH_CHECK_INTERVAL
+        $elapsed += $HEALTH_CHECK_INTERVAL
+    }
+    Write-Host " Timeout!" -ForegroundColor Red
+    return $false
+}
+
+function Wait-ForDashboard {
+    param([int]$TimeoutSec = 60)
+    $elapsed = 0
+    Write-Host "  Waiting for dashboard to be ready..." -ForegroundColor Gray -NoNewline
+    while ($elapsed -lt $TimeoutSec) {
+        if (Test-Port -Port $DASHBOARD_PORT) {
+            Write-Host " Ready!" -ForegroundColor Green
+            return $true
+        }
+        Write-Host "." -NoNewline -ForegroundColor Gray
+        Start-Sleep -Seconds $HEALTH_CHECK_INTERVAL
+        $elapsed += $HEALTH_CHECK_INTERVAL
+    }
+    Write-Host " Timeout!" -ForegroundColor Red
+    return $false
+}
+
+function Stop-ExistingServices {
+    # Kill any existing processes on our ports
+    $backendPid = (Get-NetTCPConnection -LocalPort $BACKEND_PORT -ErrorAction SilentlyContinue).OwningProcess | Select-Object -First 1
+    $dashboardPid = (Get-NetTCPConnection -LocalPort $DASHBOARD_PORT -ErrorAction SilentlyContinue).OwningProcess | Select-Object -First 1
+    
+    if ($backendPid) {
+        Stop-Process -Id $backendPid -Force -ErrorAction SilentlyContinue
+        Write-Info "Stopped existing backend (PID: $backendPid)"
+    }
+    if ($dashboardPid) {
+        Stop-Process -Id $dashboardPid -Force -ErrorAction SilentlyContinue
+        Write-Info "Stopped existing dashboard (PID: $dashboardPid)"
+    }
+    
+    # Also check PID file
+    if (Test-Path $PID_FILE) {
+        Get-Content $PID_FILE | ForEach-Object {
+            $pid = [int]$_
+            if (Get-Process -Id $pid -ErrorAction SilentlyContinue) {
+                Stop-Process -Id $pid -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Remove-Item $PID_FILE -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Save-Pids {
+    param([int]$BackendPid, [int]$DashboardPid)
+    @($BackendPid, $DashboardPid) | Out-File -FilePath $PID_FILE -Encoding UTF8
+}
+
+# ============================================================
+# MAIN SCRIPT
+# ============================================================
+
+Write-Banner "AURORA Spot Nexus - One-Click Startup"
+
+Write-Host "  Repo:  $RepoRoot"
+Write-Host "  Mode:  $Mode"
 Write-Host ""
 
-# Validate prerequisites
-Write-Host "[1/5] Checking prerequisites..." -ForegroundColor Yellow
+# Step 1: Check prerequisites
+Write-Step 1 6 "Checking prerequisites..."
 
-# Check Rust/Cargo
 $cargoVersion = cargo --version 2>$null
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "ERROR: Rust/Cargo not found. Install from https://rustup.rs" -ForegroundColor Red
+    Write-Fail "Rust/Cargo not found"
+    Write-Host ""
+    Write-Host "  Install Rust from: https://rustup.rs" -ForegroundColor Yellow
+    Write-Host "  Then restart this script." -ForegroundColor Yellow
     exit 1
 }
-Write-Host "  Cargo: $cargoVersion" -ForegroundColor Green
+Write-Success "Cargo: $cargoVersion"
 
-# Check Node/npm
 $nodeVersion = node --version 2>$null
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "ERROR: Node.js not found. Install from https://nodejs.org" -ForegroundColor Red
+    Write-Fail "Node.js not found"
+    Write-Host ""
+    Write-Host "  Install Node.js from: https://nodejs.org" -ForegroundColor Yellow
+    Write-Host "  Then restart this script." -ForegroundColor Yellow
     exit 1
 }
-Write-Host "  Node:  $nodeVersion" -ForegroundColor Green
+Write-Success "Node: $nodeVersion"
 
-$npmVersion = npm --version 2>$null
-Write-Host "  npm:   $npmVersion" -ForegroundColor Green
-
-# Mode-specific setup
-Write-Host ""
-Write-Host "[2/5] Configuring environment for $Mode mode..." -ForegroundColor Yellow
+# Step 2: Configure environment
+Write-Step 2 6 "Configuring environment..."
 
 if ($Mode -eq "dry") {
-    # DRY_RUN mode - safe testing
     $env:DRY_RUN = "true"
-    # Clear LIVE gates to avoid confusing banner
     $env:AURORA_LIVE = ""
     $env:AURORA_LIVE_OK = ""
-    Write-Host "  DRY_RUN=true (no real orders)" -ForegroundColor Green
-    Write-Host "  AURORA_LIVE/AURORA_LIVE_OK cleared" -ForegroundColor Green
+    Write-Success "DRY_RUN mode (safe, no real orders)"
 }
 elseif ($Mode -eq "live") {
-    # LIVE mode - real trading
     Write-Host ""
     Write-Host "  *** LIVE TRADING MODE ***" -ForegroundColor Red
     Write-Host ""
     
-    # Check required env vars
-    if (-not $env:BINANCE_API_KEY) {
-        Write-Host "ERROR: BINANCE_API_KEY not set" -ForegroundColor Red
-        Write-Host "Set it with: `$env:BINANCE_API_KEY = 'your_key'" -ForegroundColor Yellow
-        exit 1
-    }
-    if (-not $env:BINANCE_API_SECRET) {
-        Write-Host "ERROR: BINANCE_API_SECRET not set" -ForegroundColor Red
-        Write-Host "Set it with: `$env:BINANCE_API_SECRET = 'your_secret'" -ForegroundColor Yellow
+    # Check all required gates
+    $missing = @()
+    if (-not $env:BINANCE_API_KEY) { $missing += "BINANCE_API_KEY" }
+    if (-not $env:BINANCE_API_SECRET) { $missing += "BINANCE_API_SECRET" }
+    if ($env:AURORA_LIVE_OK -ne "YES") { $missing += "AURORA_LIVE_OK=YES" }
+    if ($env:AURORA_LIVE -ne "YES") { $missing += "AURORA_LIVE=YES" }
+    
+    if ($missing.Count -gt 0) {
+        Write-Fail "Missing LIVE gates:"
+        $missing | ForEach-Object { Write-Host "    - $_" -ForegroundColor Red }
+        Write-Host ""
+        Write-Host "  Set them with:" -ForegroundColor Yellow
+        Write-Host '    $env:BINANCE_API_KEY = "your_key"' -ForegroundColor Gray
+        Write-Host '    $env:BINANCE_API_SECRET = "your_secret"' -ForegroundColor Gray
+        Write-Host '    $env:AURORA_LIVE_OK = "YES"' -ForegroundColor Gray
+        Write-Host '    $env:AURORA_LIVE = "YES"' -ForegroundColor Gray
         exit 1
     }
     
-    # Check LIVE gates
-    if ($env:AURORA_LIVE_OK -ne "YES") {
-        Write-Host "ERROR: AURORA_LIVE_OK must be YES" -ForegroundColor Red
-        Write-Host "Set it with: `$env:AURORA_LIVE_OK = 'YES'" -ForegroundColor Yellow
-        exit 1
-    }
-    if ($env:AURORA_LIVE -ne "YES") {
-        Write-Host "ERROR: AURORA_LIVE must be YES" -ForegroundColor Red
-        Write-Host "Set it with: `$env:AURORA_LIVE = 'YES'" -ForegroundColor Yellow
-        exit 1
-    }
-    
-    # Set DRY_RUN=false via env override
     $env:DRY_RUN = "false"
-    
-    Write-Host "  BINANCE_API_KEY:    (set)" -ForegroundColor Green
-    Write-Host "  BINANCE_API_SECRET: (set)" -ForegroundColor Green
-    Write-Host "  AURORA_LIVE_OK:     YES" -ForegroundColor Green
-    Write-Host "  AURORA_LIVE:        YES" -ForegroundColor Green
-    Write-Host "  DRY_RUN:            false" -ForegroundColor Green
-    Write-Host ""
+    Write-Success "All LIVE gates verified"
+    Write-Info "BINANCE_API_KEY: (set)"
+    Write-Info "BINANCE_API_SECRET: (set)"
     
     # Require explicit confirmation
-    Write-Host "Type 'CONFIRM LIVE' to proceed with LIVE trading:" -ForegroundColor Yellow
-    $confirm = Read-Host
+    Write-Host ""
+    Write-Host "  Type 'CONFIRM LIVE' to proceed:" -ForegroundColor Yellow
+    $confirm = Read-Host "  "
     if ($confirm -ne "CONFIRM LIVE") {
-        Write-Host "LIVE mode cancelled." -ForegroundColor Red
+        Write-Fail "LIVE mode cancelled"
         exit 1
     }
-    Write-Host "  LIVE mode confirmed." -ForegroundColor Green
+    Write-Success "LIVE mode confirmed"
 }
 
-# Build backend
-Write-Host ""
-Write-Host "[3/5] Building Rust backend..." -ForegroundColor Yellow
+# Step 3: Stop existing services
+Write-Step 3 6 "Stopping existing services..."
+Stop-ExistingServices
+Write-Success "Ports cleared"
+
+# Step 4: Build and start backend
+Write-Step 4 6 "Building and starting backend..."
+
 Push-Location "$RepoRoot"
-cargo build --release
+cargo build --release 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "ERROR: Backend build failed" -ForegroundColor Red
+    Write-Fail "Backend build failed"
+    Write-Host ""
+    Write-Host "  Run 'cargo build --release' manually to see errors." -ForegroundColor Yellow
     Pop-Location
     exit 1
 }
-Write-Host "  Backend build: OK" -ForegroundColor Green
+Write-Success "Backend built"
+
+# Start backend as background process
+$backendProcess = Start-Process -FilePath "cargo" -ArgumentList "run", "--release" -WorkingDirectory "$RepoRoot" -PassThru -WindowStyle Hidden
+Write-Info "Backend started (PID: $($backendProcess.Id))"
 Pop-Location
 
-# Install dashboard dependencies
-Write-Host ""
-Write-Host "[4/5] Installing dashboard dependencies..." -ForegroundColor Yellow
+# Wait for backend to be ready
+if (-not (Wait-ForBackend -TimeoutSec $HEALTH_CHECK_TIMEOUT)) {
+    Write-Fail "Backend failed to start"
+    Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
+    exit 1
+}
+Write-Success "Backend ready at http://localhost:$BACKEND_PORT"
+
+# Step 5: Install and start dashboard
+Write-Step 5 6 "Starting dashboard..."
+
 Push-Location "$RepoRoot\dashboard_v2"
-if (Test-Path "package-lock.json") {
-    npm ci --silent
-} else {
-    npm install --silent
+
+# Install dependencies if needed
+if (-not (Test-Path "node_modules")) {
+    Write-Info "Installing dependencies..."
+    npm ci --silent 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        npm install --silent 2>&1 | Out-Null
+    }
 }
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "ERROR: Dashboard npm install failed" -ForegroundColor Red
-    Pop-Location
-    exit 1
-}
-Write-Host "  Dashboard dependencies: OK" -ForegroundColor Green
+
+# Set API URL and start dashboard
+$env:VITE_API_URL = "http://localhost:$BACKEND_PORT"
+$dashboardProcess = Start-Process -FilePath "npm" -ArgumentList "run", "dev" -WorkingDirectory "$RepoRoot\dashboard_v2" -PassThru -WindowStyle Hidden
+Write-Info "Dashboard started (PID: $($dashboardProcess.Id))"
 Pop-Location
 
-# Start services
-Write-Host ""
-Write-Host "[5/5] Starting services..." -ForegroundColor Yellow
+# Wait for dashboard to be ready
+if (-not (Wait-ForDashboard -TimeoutSec $HEALTH_CHECK_TIMEOUT)) {
+    Write-Fail "Dashboard failed to start"
+    Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
+    Stop-Process -Id $dashboardProcess.Id -Force -ErrorAction SilentlyContinue
+    exit 1
+}
+Write-Success "Dashboard ready at http://localhost:$DASHBOARD_PORT"
 
-# Set dashboard env var for backend URL
-$env:VITE_API_URL = "http://localhost:8080"
+# Save PIDs for clean shutdown
+Save-Pids -BackendPid $backendProcess.Id -DashboardPid $dashboardProcess.Id
 
-# Start backend in background
-Write-Host "  Starting backend (cargo run --release)..." -ForegroundColor Cyan
-$backendJob = Start-Job -ScriptBlock {
-    param($repoRoot, $dryRun, $auroraLive, $auroraLiveOk, $apiKey, $apiSecret)
-    Set-Location $repoRoot
-    $env:DRY_RUN = $dryRun
-    $env:AURORA_LIVE = $auroraLive
-    $env:AURORA_LIVE_OK = $auroraLiveOk
-    $env:BINANCE_API_KEY = $apiKey
-    $env:BINANCE_API_SECRET = $apiSecret
-    cargo run --release 2>&1
-} -ArgumentList $RepoRoot, $env:DRY_RUN, $env:AURORA_LIVE, $env:AURORA_LIVE_OK, $env:BINANCE_API_KEY, $env:BINANCE_API_SECRET
+# Step 6: Open browser and show success
+Write-Step 6 6 "Opening browser..."
 
-# Wait a moment for backend to start
-Start-Sleep -Seconds 3
+$dashboardUrl = "http://localhost:$DASHBOARD_PORT/dashboard"
+Start-Process $dashboardUrl
+Write-Success "Browser opened"
 
-# Start dashboard in background
-Write-Host "  Starting dashboard (npm run dev)..." -ForegroundColor Cyan
-$dashboardJob = Start-Job -ScriptBlock {
-    param($dashboardPath, $viteApiUrl)
-    Set-Location $dashboardPath
-    $env:VITE_API_URL = $viteApiUrl
-    npm run dev 2>&1
-} -ArgumentList "$RepoRoot\dashboard_v2", $env:VITE_API_URL
+# Final success banner
+Write-Banner "AURORA Spot Nexus is RUNNING!" "Green"
 
-# Wait a moment for dashboard to start
-Start-Sleep -Seconds 3
-
-# Print URLs
-Write-Host ""
-Write-Host "========================================" -ForegroundColor Green
-Write-Host "  AURORA Spot Nexus is running!" -ForegroundColor Green
-Write-Host "========================================" -ForegroundColor Green
-Write-Host ""
-Write-Host "  Dashboard URL: http://localhost:5173/dashboard" -ForegroundColor Cyan
-Write-Host "  API state:     http://localhost:8080/api/state" -ForegroundColor Cyan
+Write-Host "  Dashboard:  $dashboardUrl" -ForegroundColor Cyan
+Write-Host "  API State:  http://localhost:$BACKEND_PORT/api/state" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Mode: $Mode" -ForegroundColor $(if ($Mode -eq "live") { "Red" } else { "Green" })
 Write-Host ""
-Write-Host "Press Ctrl+C to stop both services." -ForegroundColor Yellow
+Write-Host "  To stop: Run .\STOP.ps1 or close this window" -ForegroundColor Yellow
 Write-Host ""
 
-# Keep script running and show output
+# Keep script running to maintain processes
+Write-Host "Press Ctrl+C to stop all services..." -ForegroundColor Gray
 try {
     while ($true) {
-        # Check if jobs are still running
-        $backendState = (Get-Job -Id $backendJob.Id).State
-        $dashboardState = (Get-Job -Id $dashboardJob.Id).State
+        # Check if processes are still running
+        $backendRunning = Get-Process -Id $backendProcess.Id -ErrorAction SilentlyContinue
+        $dashboardRunning = Get-Process -Id $dashboardProcess.Id -ErrorAction SilentlyContinue
         
-        if ($backendState -eq "Failed" -or $dashboardState -eq "Failed") {
-            Write-Host "ERROR: A service has failed" -ForegroundColor Red
-            if ($backendState -eq "Failed") {
-                Write-Host "Backend output:" -ForegroundColor Red
-                Receive-Job -Id $backendJob.Id
-            }
-            if ($dashboardState -eq "Failed") {
-                Write-Host "Dashboard output:" -ForegroundColor Red
-                Receive-Job -Id $dashboardJob.Id
-            }
+        if (-not $backendRunning) {
+            Write-Host ""
+            Write-Fail "Backend stopped unexpectedly"
+            break
+        }
+        if (-not $dashboardRunning) {
+            Write-Host ""
+            Write-Fail "Dashboard stopped unexpectedly"
             break
         }
         
@@ -224,12 +340,10 @@ try {
     }
 }
 finally {
-    # Cleanup on exit
     Write-Host ""
     Write-Host "Stopping services..." -ForegroundColor Yellow
-    Stop-Job -Id $backendJob.Id -ErrorAction SilentlyContinue
-    Stop-Job -Id $dashboardJob.Id -ErrorAction SilentlyContinue
-    Remove-Job -Id $backendJob.Id -Force -ErrorAction SilentlyContinue
-    Remove-Job -Id $dashboardJob.Id -Force -ErrorAction SilentlyContinue
+    Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
+    Stop-Process -Id $dashboardProcess.Id -Force -ErrorAction SilentlyContinue
+    Remove-Item $PID_FILE -Force -ErrorAction SilentlyContinue
     Write-Host "Services stopped." -ForegroundColor Green
 }
