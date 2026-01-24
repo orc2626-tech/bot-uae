@@ -3,7 +3,7 @@
     AURORA Spot Nexus - Professional One-Click Startup (Windows)
     
 .DESCRIPTION
-    Starts both the Rust backend and React dashboard with a single click.
+    Single-port production setup: Backend serves both API and dashboard on port 8080.
     Features: Health checks, auto-browser, progress indicators, clean shutdown.
     
 .PARAMETER Mode
@@ -24,7 +24,6 @@ param(
 # CONFIGURATION
 # ============================================================
 $BACKEND_PORT = 8080
-$DASHBOARD_PORT = 5173
 $HEALTH_CHECK_TIMEOUT = 60  # seconds
 $HEALTH_CHECK_INTERVAL = 2  # seconds
 
@@ -110,9 +109,14 @@ function Wait-ForDashboard {
     $elapsed = 0
     Write-Host "  Waiting for dashboard to be ready..." -ForegroundColor Gray -NoNewline
     while ($elapsed -lt $TimeoutSec) {
-        if (Test-Port -Port $DASHBOARD_PORT) {
-            Write-Host " Ready!" -ForegroundColor Green
-            return $true
+        try {
+            $response = Invoke-WebRequest -Uri "http://localhost:$BACKEND_PORT/" -TimeoutSec 2 -UseBasicParsing -ErrorAction SilentlyContinue
+            if ($response.StatusCode -eq 200) {
+                Write-Host " Ready!" -ForegroundColor Green
+                return $true
+            }
+        } catch {
+            # Not ready yet
         }
         Write-Host "." -NoNewline -ForegroundColor Gray
         Start-Sleep -Seconds $HEALTH_CHECK_INTERVAL
@@ -125,15 +129,10 @@ function Wait-ForDashboard {
 function Stop-ExistingServices {
     # Kill any existing processes on our ports
     $backendPid = (Get-NetTCPConnection -LocalPort $BACKEND_PORT -ErrorAction SilentlyContinue).OwningProcess | Select-Object -First 1
-    $dashboardPid = (Get-NetTCPConnection -LocalPort $DASHBOARD_PORT -ErrorAction SilentlyContinue).OwningProcess | Select-Object -First 1
     
     if ($backendPid) {
         Stop-Process -Id $backendPid -Force -ErrorAction SilentlyContinue
         Write-Info "Stopped existing backend (PID: $backendPid)"
-    }
-    if ($dashboardPid) {
-        Stop-Process -Id $dashboardPid -Force -ErrorAction SilentlyContinue
-        Write-Info "Stopped existing dashboard (PID: $dashboardPid)"
     }
     
     # Also check PID file
@@ -149,8 +148,8 @@ function Stop-ExistingServices {
 }
 
 function Save-Pids {
-    param([int]$BackendPid, [int]$DashboardPid)
-    @($BackendPid, $DashboardPid) | Out-File -FilePath $PID_FILE -Encoding UTF8
+    param([int]$BackendPid)
+    @($BackendPid) | Out-File -FilePath $PID_FILE -Encoding UTF8
 }
 
 # ============================================================
@@ -164,7 +163,7 @@ Write-Host "  Mode:  $Mode"
 Write-Host ""
 
 # Step 1: Check prerequisites
-Write-Step 1 6 "Checking prerequisites..."
+Write-Step 1 5 "Checking prerequisites..."
 
 $cargoVersion = cargo --version 2>$null
 if ($LASTEXITCODE -ne 0) {
@@ -187,7 +186,7 @@ if ($LASTEXITCODE -ne 0) {
 Write-Success "Node: $nodeVersion"
 
 # Step 2: Configure environment
-Write-Step 2 6 "Configuring environment..."
+Write-Step 2 5 "Configuring environment..."
 
 if ($Mode -eq "dry") {
     $env:DRY_RUN = "true"
@@ -236,14 +235,41 @@ elseif ($Mode -eq "live") {
 }
 
 # Step 3: Stop existing services
-Write-Step 3 6 "Stopping existing services..."
+Write-Step 3 5 "Stopping existing services..."
 Stop-ExistingServices
 Write-Success "Ports cleared"
 
-# Step 4: Build and start backend
-Write-Step 4 6 "Building and starting backend..."
+# Step 4: Build dashboard and backend
+Write-Step 4 5 "Building dashboard and backend..."
 
+# Build dashboard first (so backend can serve it)
+Push-Location "$RepoRoot\dashboard_v2"
+
+# Install dependencies if needed
+if (-not (Test-Path "node_modules")) {
+    Write-Info "Installing dashboard dependencies..."
+    npm ci --silent 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        npm install --silent 2>&1 | Out-Null
+    }
+}
+
+# Build dashboard to dist/
+Write-Info "Building dashboard..."
+npm run build 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Fail "Dashboard build failed"
+    Write-Host ""
+    Write-Host "  Run 'npm run build' in dashboard_v2/ manually to see errors." -ForegroundColor Yellow
+    Pop-Location
+    exit 1
+}
+Write-Success "Dashboard built to dist/"
+Pop-Location
+
+# Build backend
 Push-Location "$RepoRoot"
+Write-Info "Building backend..."
 cargo build --release 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) {
     Write-Fail "Backend build failed"
@@ -254,7 +280,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Success "Backend built"
 
-# Start backend as background process
+# Start backend as background process (serves both API and dashboard)
 $backendProcess = Start-Process -FilePath "cargo" -ArgumentList "run", "--release" -WorkingDirectory "$RepoRoot" -PassThru -WindowStyle Hidden
 Write-Info "Backend started (PID: $($backendProcess.Id))"
 Pop-Location
@@ -267,42 +293,21 @@ if (-not (Wait-ForBackend -TimeoutSec $HEALTH_CHECK_TIMEOUT)) {
 }
 Write-Success "Backend ready at http://localhost:$BACKEND_PORT"
 
-# Step 5: Install and start dashboard
-Write-Step 5 6 "Starting dashboard..."
-
-Push-Location "$RepoRoot\dashboard_v2"
-
-# Install dependencies if needed
-if (-not (Test-Path "node_modules")) {
-    Write-Info "Installing dependencies..."
-    npm ci --silent 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        npm install --silent 2>&1 | Out-Null
-    }
-}
-
-# Set API URL and start dashboard
-$env:VITE_API_URL = "http://localhost:$BACKEND_PORT"
-$dashboardProcess = Start-Process -FilePath "npm" -ArgumentList "run", "dev" -WorkingDirectory "$RepoRoot\dashboard_v2" -PassThru -WindowStyle Hidden
-Write-Info "Dashboard started (PID: $($dashboardProcess.Id))"
-Pop-Location
-
-# Wait for dashboard to be ready
+# Wait for dashboard to be served
 if (-not (Wait-ForDashboard -TimeoutSec $HEALTH_CHECK_TIMEOUT)) {
-    Write-Fail "Dashboard failed to start"
+    Write-Fail "Dashboard not accessible"
     Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
-    Stop-Process -Id $dashboardProcess.Id -Force -ErrorAction SilentlyContinue
     exit 1
 }
-Write-Success "Dashboard ready at http://localhost:$DASHBOARD_PORT"
+Write-Success "Dashboard served at http://localhost:$BACKEND_PORT"
 
 # Save PIDs for clean shutdown
-Save-Pids -BackendPid $backendProcess.Id -DashboardPid $dashboardProcess.Id
+Save-Pids -BackendPid $backendProcess.Id
 
-# Step 6: Open browser and show success
-Write-Step 6 6 "Opening browser..."
+# Step 5: Open browser and show success
+Write-Step 5 5 "Opening browser..."
 
-$dashboardUrl = "http://localhost:$DASHBOARD_PORT/dashboard"
+$dashboardUrl = "http://localhost:$BACKEND_PORT"
 Start-Process $dashboardUrl
 Write-Success "Browser opened"
 
@@ -314,6 +319,8 @@ Write-Host "  API State:  http://localhost:$BACKEND_PORT/api/state" -ForegroundC
 Write-Host ""
 Write-Host "  Mode: $Mode" -ForegroundColor $(if ($Mode -eq "live") { "Red" } else { "Green" })
 Write-Host ""
+Write-Host "  Single-port mode: Backend serves both API and dashboard on port $BACKEND_PORT" -ForegroundColor Gray
+Write-Host ""
 Write-Host "  To stop: Run .\STOP.ps1 or close this window" -ForegroundColor Yellow
 Write-Host ""
 
@@ -321,18 +328,12 @@ Write-Host ""
 Write-Host "Press Ctrl+C to stop all services..." -ForegroundColor Gray
 try {
     while ($true) {
-        # Check if processes are still running
+        # Check if backend is still running
         $backendRunning = Get-Process -Id $backendProcess.Id -ErrorAction SilentlyContinue
-        $dashboardRunning = Get-Process -Id $dashboardProcess.Id -ErrorAction SilentlyContinue
         
         if (-not $backendRunning) {
             Write-Host ""
             Write-Fail "Backend stopped unexpectedly"
-            break
-        }
-        if (-not $dashboardRunning) {
-            Write-Host ""
-            Write-Fail "Dashboard stopped unexpectedly"
             break
         }
         
@@ -343,7 +344,6 @@ finally {
     Write-Host ""
     Write-Host "Stopping services..." -ForegroundColor Yellow
     Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
-    Stop-Process -Id $dashboardProcess.Id -Force -ErrorAction SilentlyContinue
     Remove-Item $PID_FILE -Force -ErrorAction SilentlyContinue
     Write-Host "Services stopped." -ForegroundColor Green
 }

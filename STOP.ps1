@@ -3,7 +3,7 @@
     AURORA Spot Nexus - Stop all services (Windows)
     
 .DESCRIPTION
-    Cleanly stops the backend and dashboard services.
+    Cleanly stops the backend service (single-port mode).
     
 .EXAMPLE
     .\STOP.ps1
@@ -11,7 +11,6 @@
 
 # Configuration
 $BACKEND_PORT = 8080
-$DASHBOARD_PORT = 5173
 
 $RepoRoot = $PSScriptRoot
 if (-not $RepoRoot) {
@@ -54,28 +53,7 @@ if ($backendPid) {
     }
 }
 
-$dashboardPid = (Get-NetTCPConnection -LocalPort $DASHBOARD_PORT -ErrorAction SilentlyContinue).OwningProcess | Select-Object -First 1
-if ($dashboardPid) {
-    $proc = Get-Process -Id $dashboardPid -ErrorAction SilentlyContinue
-    if ($proc) {
-        Stop-Process -Id $dashboardPid -Force -ErrorAction SilentlyContinue
-        Write-Host "  [OK] Stopped dashboard on port $DASHBOARD_PORT (PID: $dashboardPid)" -ForegroundColor Green
-        $stopped++
-    }
-}
-
-# Kill any orphaned node processes from npm run dev
-Get-Process -Name "node" -ErrorAction SilentlyContinue | Where-Object {
-    $_.MainWindowTitle -eq "" -and $_.Path -match "node"
-} | ForEach-Object {
-    # Only kill if it looks like a Vite dev server
-    $cmdLine = (Get-CimInstance Win32_Process -Filter "ProcessId = $($_.Id)" -ErrorAction SilentlyContinue).CommandLine
-    if ($cmdLine -match "vite" -or $cmdLine -match "dashboard_v2") {
-        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-        Write-Host "  [OK] Stopped orphaned node process (PID: $($_.Id))" -ForegroundColor Green
-        $stopped++
-    }
-}
+# Note: In single-port mode, dashboard is served by backend, no separate process needed
 
 Write-Host ""
 if ($stopped -gt 0) {
