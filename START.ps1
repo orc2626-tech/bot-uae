@@ -4,7 +4,7 @@
     
 .DESCRIPTION
     Single-port production setup: Backend serves both API and dashboard on port 8080.
-    Features: Health checks, auto-browser, progress indicators, clean shutdown.
+    Features: 2-step health checks, logging, auto-browser, clean shutdown.
     
 .PARAMETER Mode
     "dry" (default) - Safe testing mode, no real orders
@@ -24,8 +24,8 @@ param(
 # CONFIGURATION
 # ============================================================
 $BACKEND_PORT = 8080
-$HEALTH_CHECK_TIMEOUT = 60  # seconds
-$HEALTH_CHECK_INTERVAL = 2  # seconds
+$HEALTH_CHECK_TIMEOUT = 120  # seconds (increased for first run)
+$HEALTH_CHECK_INTERVAL = 2   # seconds
 
 # Use $PSScriptRoot for reliable path detection (works with spaces)
 $RepoRoot = $PSScriptRoot
@@ -35,6 +35,10 @@ if (-not $RepoRoot) {
 
 # PID file for clean shutdown
 $PID_FILE = Join-Path $RepoRoot ".aurora_pids"
+
+# Log directory and file
+$LOG_DIR = Join-Path $RepoRoot "logs"
+$BACKEND_LOG = Join-Path $LOG_DIR "backend.log"
 
 # ============================================================
 # HELPER FUNCTIONS
@@ -70,60 +74,76 @@ function Write-Info {
     Write-Host "  $Text" -ForegroundColor Gray
 }
 
-function Test-Port {
+function Test-PortListening {
     param([int]$Port)
+    $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    return ($null -ne $conn)
+}
+
+function Wait-ForPortListening {
+    param([int]$Port, [int]$TimeoutSec = 120)
+    $elapsed = 0
+    Write-Host "  Step A: Waiting for port $Port to be listening..." -ForegroundColor Gray -NoNewline
+    while ($elapsed -lt $TimeoutSec) {
+        if (Test-PortListening -Port $Port) {
+            Write-Host " Listening!" -ForegroundColor Green
+            return $true
+        }
+        Write-Host "." -NoNewline -ForegroundColor Gray
+        Start-Sleep -Seconds $HEALTH_CHECK_INTERVAL
+        $elapsed += $HEALTH_CHECK_INTERVAL
+    }
+    Write-Host " Timeout!" -ForegroundColor Red
+    return $false
+}
+
+function Wait-ForHttpReady {
+    param([string]$Url, [int]$TimeoutSec = 120)
+    $elapsed = 0
+    Write-Host "  Step B: Waiting for HTTP $Url..." -ForegroundColor Gray -NoNewline
+    while ($elapsed -lt $TimeoutSec) {
+        try {
+            $response = Invoke-WebRequest -Uri $Url -TimeoutSec 3 -UseBasicParsing -ErrorAction SilentlyContinue
+            if ($response.StatusCode -eq 200) {
+                Write-Host " Ready!" -ForegroundColor Green
+                return $response.Content
+            }
+        } catch {
+            # Not ready yet
+        }
+        Write-Host "." -NoNewline -ForegroundColor Gray
+        Start-Sleep -Seconds $HEALTH_CHECK_INTERVAL
+        $elapsed += $HEALTH_CHECK_INTERVAL
+    }
+    Write-Host " Timeout!" -ForegroundColor Red
+    return $null
+}
+
+function Show-BackendLogs {
+    param([int]$Lines = 50)
+    if (Test-Path $BACKEND_LOG) {
+        Write-Host ""
+        Write-Host "  Last $Lines lines of backend log:" -ForegroundColor Yellow
+        Write-Host "  ----------------------------------------" -ForegroundColor Gray
+        Get-Content $BACKEND_LOG -Tail $Lines | ForEach-Object {
+            Write-Host "  $_" -ForegroundColor Gray
+        }
+        Write-Host "  ----------------------------------------" -ForegroundColor Gray
+    } else {
+        Write-Host "  No backend log found at: $BACKEND_LOG" -ForegroundColor Gray
+    }
+}
+
+function Get-ApiState {
     try {
-        $connection = New-Object System.Net.Sockets.TcpClient
-        $connection.Connect("127.0.0.1", $Port)
-        $connection.Close()
-        return $true
+        $response = Invoke-WebRequest -Uri "http://127.0.0.1:$BACKEND_PORT/api/state" -TimeoutSec 5 -UseBasicParsing -ErrorAction SilentlyContinue
+        if ($response.StatusCode -eq 200) {
+            return $response.Content | ConvertFrom-Json
+        }
     } catch {
-        return $false
+        return $null
     }
-}
-
-function Wait-ForBackend {
-    param([int]$TimeoutSec = 60)
-    $elapsed = 0
-    Write-Host "  Waiting for backend to be ready..." -ForegroundColor Gray -NoNewline
-    while ($elapsed -lt $TimeoutSec) {
-        try {
-            $response = Invoke-WebRequest -Uri "http://localhost:$BACKEND_PORT/api/state" -TimeoutSec 2 -UseBasicParsing -ErrorAction SilentlyContinue
-            if ($response.StatusCode -eq 200) {
-                Write-Host " Ready!" -ForegroundColor Green
-                return $true
-            }
-        } catch {
-            # Not ready yet
-        }
-        Write-Host "." -NoNewline -ForegroundColor Gray
-        Start-Sleep -Seconds $HEALTH_CHECK_INTERVAL
-        $elapsed += $HEALTH_CHECK_INTERVAL
-    }
-    Write-Host " Timeout!" -ForegroundColor Red
-    return $false
-}
-
-function Wait-ForDashboard {
-    param([int]$TimeoutSec = 60)
-    $elapsed = 0
-    Write-Host "  Waiting for dashboard to be ready..." -ForegroundColor Gray -NoNewline
-    while ($elapsed -lt $TimeoutSec) {
-        try {
-            $response = Invoke-WebRequest -Uri "http://localhost:$BACKEND_PORT/" -TimeoutSec 2 -UseBasicParsing -ErrorAction SilentlyContinue
-            if ($response.StatusCode -eq 200) {
-                Write-Host " Ready!" -ForegroundColor Green
-                return $true
-            }
-        } catch {
-            # Not ready yet
-        }
-        Write-Host "." -NoNewline -ForegroundColor Gray
-        Start-Sleep -Seconds $HEALTH_CHECK_INTERVAL
-        $elapsed += $HEALTH_CHECK_INTERVAL
-    }
-    Write-Host " Timeout!" -ForegroundColor Red
-    return $false
+    return $null
 }
 
 function Stop-ExistingServices {
@@ -161,6 +181,11 @@ Write-Banner "AURORA Spot Nexus - One-Click Startup"
 Write-Host "  Repo:  $RepoRoot"
 Write-Host "  Mode:  $Mode"
 Write-Host ""
+
+# Ensure logs directory exists
+if (-not (Test-Path $LOG_DIR)) {
+    New-Item -ItemType Directory -Path $LOG_DIR -Force | Out-Null
+}
 
 # Step 1: Check prerequisites
 Write-Step 1 5 "Checking prerequisites..."
@@ -267,39 +292,52 @@ if ($LASTEXITCODE -ne 0) {
 Write-Success "Dashboard built to dist/"
 Pop-Location
 
-# Build backend
+# Build backend (debug for faster build)
 Push-Location "$RepoRoot"
 Write-Info "Building backend..."
-cargo build --release 2>&1 | Out-Null
+cargo build 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) {
     Write-Fail "Backend build failed"
     Write-Host ""
-    Write-Host "  Run 'cargo build --release' manually to see errors." -ForegroundColor Yellow
+    Write-Host "  Run 'cargo build' manually to see errors." -ForegroundColor Yellow
     Pop-Location
     exit 1
 }
 Write-Success "Backend built"
 
-# Start backend as background process (serves both API and dashboard)
-$backendProcess = Start-Process -FilePath "cargo" -ArgumentList "run", "--release" -WorkingDirectory "$RepoRoot" -PassThru -WindowStyle Hidden
+# Determine exe path
+$exePath = Join-Path $RepoRoot "target\debug\aurora_spot_nexus.exe"
+if (-not (Test-Path $exePath)) {
+    Write-Fail "Backend exe not found at: $exePath"
+    Pop-Location
+    exit 1
+}
+Write-Info "Exe: $exePath"
+
+# Start backend exe directly with logging
+Write-Info "Starting backend (logging to $BACKEND_LOG)..."
+$backendProcess = Start-Process -FilePath $exePath -WorkingDirectory "$RepoRoot" -PassThru -WindowStyle Hidden -RedirectStandardOutput $BACKEND_LOG -RedirectStandardError $BACKEND_LOG
 Write-Info "Backend started (PID: $($backendProcess.Id))"
 Pop-Location
 
-# Wait for backend to be ready
-if (-not (Wait-ForBackend -TimeoutSec $HEALTH_CHECK_TIMEOUT)) {
-    Write-Fail "Backend failed to start"
+# 2-step health check
+# Step A: Wait for port to be listening
+if (-not (Wait-ForPortListening -Port $BACKEND_PORT -TimeoutSec $HEALTH_CHECK_TIMEOUT)) {
+    Write-Fail "Backend failed to start (port not listening)"
+    Show-BackendLogs -Lines 50
+    Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
+    exit 1
+}
+
+# Step B: Wait for HTTP /api/state to return 200
+$stateJson = Wait-ForHttpReady -Url "http://127.0.0.1:$BACKEND_PORT/api/state" -TimeoutSec $HEALTH_CHECK_TIMEOUT
+if (-not $stateJson) {
+    Write-Fail "Backend failed to respond to /api/state"
+    Show-BackendLogs -Lines 50
     Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
     exit 1
 }
 Write-Success "Backend ready at http://localhost:$BACKEND_PORT"
-
-# Wait for dashboard to be served
-if (-not (Wait-ForDashboard -TimeoutSec $HEALTH_CHECK_TIMEOUT)) {
-    Write-Fail "Dashboard not accessible"
-    Stop-Process -Id $backendProcess.Id -Force -ErrorAction SilentlyContinue
-    exit 1
-}
-Write-Success "Dashboard served at http://localhost:$BACKEND_PORT"
 
 # Save PIDs for clean shutdown
 Save-Pids -BackendPid $backendProcess.Id
@@ -311,11 +349,25 @@ $dashboardUrl = "http://localhost:$BACKEND_PORT"
 Start-Process $dashboardUrl
 Write-Success "Browser opened"
 
+# Get and display API state
+$apiState = Get-ApiState
+if ($apiState) {
+    Write-Host ""
+    Write-Host "  === API State ===" -ForegroundColor Cyan
+    Write-Host "  dry_run:              $($apiState.dry_run)" -ForegroundColor $(if ($apiState.dry_run) { "Green" } else { "Red" })
+    Write-Host "  live_trading_enabled: $($apiState.live_trading_enabled)" -ForegroundColor $(if ($apiState.live_trading_enabled) { "Red" } else { "Green" })
+    Write-Host "  paused:               $($apiState.paused)" -ForegroundColor $(if ($apiState.paused) { "Yellow" } else { "Green" })
+    if ($apiState.blocked_reason) {
+        Write-Host "  blocked_reason:       $($apiState.blocked_reason)" -ForegroundColor Yellow
+    }
+}
+
 # Final success banner
 Write-Banner "AURORA Spot Nexus is RUNNING!" "Green"
 
 Write-Host "  Dashboard:  $dashboardUrl" -ForegroundColor Cyan
 Write-Host "  API State:  http://localhost:$BACKEND_PORT/api/state" -ForegroundColor Cyan
+Write-Host "  Logs:       $BACKEND_LOG" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Mode: $Mode" -ForegroundColor $(if ($Mode -eq "live") { "Red" } else { "Green" })
 Write-Host ""
@@ -334,6 +386,7 @@ try {
         if (-not $backendRunning) {
             Write-Host ""
             Write-Fail "Backend stopped unexpectedly"
+            Show-BackendLogs -Lines 50
             break
         }
         
