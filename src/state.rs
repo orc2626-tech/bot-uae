@@ -438,6 +438,13 @@ pub struct BotRuntime {
     #[serde(default)]
     pub configured_symbols: Vec<String>,
 
+    // Operator control: request reconcile on-demand (set via /api/control/reconcile).
+    #[serde(default)]
+    pub reconcile_requested: bool,
+
+    // Operator control: request force close for a specific symbol (set via /api/control/force_close_market).
+    #[serde(default)]
+    pub force_close_symbol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

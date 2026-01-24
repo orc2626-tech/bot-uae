@@ -436,7 +436,18 @@ impl BinanceRest {
         .await
     }
 
-    pub async fn get_order(&self, symbol: &str, client_id: &str) -> anyhow::Result<serde_json::Value> {
+    pub async fn get_order(&self, symbol: &str, order_id: i64) -> anyhow::Result<serde_json::Value> {
+        self.get_signed(
+            "/api/v3/order",
+            vec![
+                ("symbol".into(), symbol.into()),
+                ("orderId".into(), order_id.to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn get_order_by_client_id(&self, symbol: &str, client_id: &str) -> anyhow::Result<serde_json::Value> {
         self.get_signed(
             "/api/v3/order",
             vec![

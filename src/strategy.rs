@@ -91,6 +91,46 @@ pub fn check_spread_gate(m: &MarketTop, max_spread_pct: f64) -> Result<(), Strin
     Ok(())
 }
 
+/// Check market data staleness gate. Returns Err with reason if market data is stale.
+/// Blocks new entries when market WS is disconnected OR last tick age > max_stale_ms.
+pub fn check_market_data_gate(
+    market_ws_connected: bool,
+    last_market_tick_ms: i64,
+    now_ms: i64,
+    max_stale_ms: i64,
+) -> Result<(), String> {
+    if !market_ws_connected {
+        return Err("MARKET_DATA_STALE ws_disconnected".to_string());
+    }
+    if last_market_tick_ms > 0 {
+        let age_ms = now_ms - last_market_tick_ms;
+        if age_ms > max_stale_ms {
+            return Err(format!(
+                "MARKET_DATA_STALE age={}ms > max={}ms",
+                age_ms, max_stale_ms
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check exposure limit gate. Returns Err with reason if at max positions.
+/// Counts BOTH OPEN and CLOSING positions (positions in CLOSING still block new entries).
+pub fn check_exposure_gate(
+    open_positions: usize,
+    closing_positions: usize,
+    max_open_positions: u32,
+) -> Result<(), String> {
+    let total = open_positions + closing_positions;
+    if total >= max_open_positions as usize {
+        return Err(format!(
+            "EXPOSURE_LIMIT positions={} (open={} closing={}) >= max={}",
+            total, open_positions, closing_positions, max_open_positions
+        ));
+    }
+    Ok(())
+}
+
 /// Check per-symbol trade cap. Returns Err with reason if blocked.
 pub fn check_symbol_trade_cap(
     rt: &BotRuntime,
@@ -209,6 +249,29 @@ pub fn decide_with_gates(
     order_flow: Option<&OrderFlowState>,
     now_ms: i64,
 ) -> Decision {
+    // Use extended version with default market data params (backward compatible)
+    decide_with_gates_extended(
+        cfg, rt, m, session, risk, order_flow, now_ms,
+        true,  // market_ws_connected (assume connected for backward compat)
+        now_ms, // last_market_tick_ms (assume fresh)
+        0, 0,  // open_positions, closing_positions (will be checked elsewhere)
+    )
+}
+
+/// Extended decision function with all gates including market data staleness and exposure.
+pub fn decide_with_gates_extended(
+    cfg: &Config,
+    rt: &BotRuntime,
+    m: &MarketTop,
+    session: &SessionState,
+    risk: &RiskState,
+    order_flow: Option<&OrderFlowState>,
+    now_ms: i64,
+    market_ws_connected: bool,
+    last_market_tick_ms: i64,
+    open_positions: usize,
+    closing_positions: usize,
+) -> Decision {
     // === PRIORITY GATES (checked first, before any market analysis) ===
     
     // 1. Kill switch / pause (highest priority)
@@ -219,32 +282,45 @@ pub fn decide_with_gates(
         return Decision::NoTrade { reason: "PAUSED".into() };
     }
     
-    // 2. Session-based trading gate (Asia/London/NY UTC)
+    // 2. Market data staleness gate (block if WS disconnected or data stale >10s)
+    let max_stale_ms = 10_000; // 10 seconds
+    if let Err(reason) = check_market_data_gate(market_ws_connected, last_market_tick_ms, now_ms, max_stale_ms) {
+        return Decision::NoTrade { reason };
+    }
+    
+    // 3. Exposure limit gate (count OPEN + CLOSING positions)
+    if open_positions > 0 || closing_positions > 0 {
+        if let Err(reason) = check_exposure_gate(open_positions, closing_positions, rt.max_open_positions) {
+            return Decision::NoTrade { reason };
+        }
+    }
+    
+    // 4. Session-based trading gate (Asia/London/NY UTC)
     if let Err(reason) = check_session_gate(session) {
         return Decision::NoTrade { reason };
     }
     
-    // 3. Risk management gates (daily loss, cooldown, circuit breakers)
+    // 5. Risk management gates (daily loss, cooldown, circuit breakers)
     if let Err(reason) = check_risk_gate(risk) {
         return Decision::NoTrade { reason };
     }
     
-    // 4. Daily trade cap (account-wide)
+    // 6. Daily trade cap (account-wide)
     if let Err(reason) = check_daily_trade_cap(rt) {
         return Decision::NoTrade { reason };
     }
     
-    // 5. Per-symbol trade cap
+    // 7. Per-symbol trade cap
     if let Err(reason) = check_symbol_trade_cap(rt, &m.symbol) {
         return Decision::NoTrade { reason };
     }
     
-    // 6. Entry cooldown (min_seconds_between_entries)
+    // 8. Entry cooldown (min_seconds_between_entries)
     if let Err(reason) = check_entry_cooldown(rt, now_ms) {
         return Decision::NoTrade { reason };
     }
     
-    // 7. Order flow gate (if available)
+    // 9. Order flow gate (if available)
     if let Some(of) = order_flow {
         let max_vpin = cfg.quality.max_vpin_for_entry;
         if let Err(reason) = check_order_flow_gate(of, max_vpin) {
@@ -252,7 +328,7 @@ pub fn decide_with_gates(
         }
     }
     
-    // 8. Spread gate (block entries when spread is too wide)
+    // 10. Spread gate (block entries when spread is too wide)
     let max_spread_pct = cfg.quality.max_spread_pct;
     if let Err(reason) = check_spread_gate(m, max_spread_pct) {
         return Decision::NoTrade { reason };

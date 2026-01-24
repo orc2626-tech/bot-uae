@@ -1625,7 +1625,7 @@ async fn reconcile_once(
 
         for p in positions {
             if (p.stage == "WORKING" || p.stage == "ENTRY_FILLED") && !p.entry_counted {
-                if let Ok(o) = rest.get_order(&p.symbol, &p.working_client_order_id).await {
+                if let Ok(o) = rest.get_order_by_client_id(&p.symbol, &p.working_client_order_id).await {
                     let st = o.get("status").and_then(|x| x.as_str()).unwrap_or("");
                     if st == "FILLED" {
                         let mut s = app.write().await;
@@ -1655,7 +1655,7 @@ async fn reconcile_once(
                 }
             } else if p.stage == "CLOSING_TIME" {
                 if let Some(cid) = p.time_exit_client_order_id.clone() {
-                    if let Ok(o) = rest.get_order(&p.symbol, &cid).await {
+                    if let Ok(o) = rest.get_order_by_client_id(&p.symbol, &cid).await {
                         let st = o.get("status").and_then(|x| x.as_str()).unwrap_or("");
                         if st == "FILLED" {
                             let mut s = app.write().await;
@@ -2703,7 +2703,12 @@ fn record_blocker_symbol(
 
 // =============================================================================
 // FORCED UNSTUCK EXIT: Force-close positions stuck in CLOSING state > max_close_wait_secs
+// With polling until filled and max_attempts/backoff for reliability.
 // =============================================================================
+const MAX_FORCE_CLOSE_ATTEMPTS: u32 = 3;
+const FORCE_CLOSE_POLL_INTERVAL_MS: u64 = 2000;
+const FORCE_CLOSE_POLL_MAX_WAIT_MS: u64 = 30000;
+
 async fn force_unstuck_once(
     cfg: &crate::config::Config,
     app: &Arc<RwLock<AppState>>,
@@ -2725,17 +2730,26 @@ async fn force_unstuck_once(
         return Ok(());
     }
 
-    // Find positions that are stuck in CLOSING state
+    // Check for operator-requested force close
+    let force_close_symbol = {
+        let mut s = app.write().await;
+        s.runtime.force_close_symbol.take()
+    };
+
+    // Find positions that are stuck in CLOSING state OR operator-requested
     let snap = app.read().await.clone();
-    let mut stuck_positions: Vec<(String, f64, String, i64)> = Vec::new();
+    let mut stuck_positions: Vec<(String, f64, String, i64, bool)> = Vec::new(); // (symbol, qty, list_id, duration_ms, is_operator_request)
 
     for p in &snap.positions {
+        // Check if this is an operator-requested force close
+        let is_operator_request = force_close_symbol.as_ref().map(|s| s == &p.symbol).unwrap_or(false);
+        
         // Check if position is in a closing state (CLOSING_TIME or has time_exit_client_order_id)
         let is_closing = p.stage == "CLOSING_TIME" 
             || p.closing_started_ms > 0 
             || p.time_exit_client_order_id.is_some();
 
-        if !is_closing {
+        if !is_closing && !is_operator_request {
             continue;
         }
 
@@ -2751,24 +2765,30 @@ async fn force_unstuck_once(
 
         let closing_duration_ms = now - closing_started;
 
-        if closing_duration_ms > max_close_wait_ms {
+        // Force close if: stuck too long OR operator requested
+        if closing_duration_ms > max_close_wait_ms || is_operator_request {
             stuck_positions.push((
                 p.symbol.clone(),
                 p.qty,
                 p.list_client_order_id.clone(),
                 closing_duration_ms,
+                is_operator_request,
             ));
         }
     }
     drop(snap);
 
-    // Force-close stuck positions
-    for (symbol, qty, list_id, duration_ms) in stuck_positions {
+    // Force-close stuck positions with retry logic
+    for (symbol, qty, list_id, duration_ms, is_operator_request) in stuck_positions {
+        let trigger_reason = if is_operator_request {
+            "operator_request".to_string()
+        } else {
+            format!("stuck {}s > max {}s", duration_ms / 1000, cfg.bot.max_close_wait_secs)
+        };
+        
         warn!(
-            "FORCE_UNSTUCK: {} stuck in CLOSING for {}s (max={}s), forcing exit",
-            symbol,
-            duration_ms / 1000,
-            cfg.bot.max_close_wait_secs
+            "FORCE_UNSTUCK: {} triggering force close (reason: {})",
+            symbol, trigger_reason
         );
 
         // 1) Cancel all open orders for this symbol
@@ -2782,110 +2802,175 @@ async fn force_unstuck_once(
             }
         }
 
-        // 2) Get current balance to determine actual qty to sell
-        let actual_qty = {
-            let base = base_asset_from_symbol(&symbol);
-            if let Ok(acc) = rest.get_account().await {
-                let balances = acc.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                let mut free = 0.0;
-                for b in balances {
-                    let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
-                    if a == base {
-                        free = parse_f64_str(&b, "free");
-                        break;
-                    }
-                }
-                free
-            } else {
-                qty
+        // Retry loop with backoff
+        let mut attempt = 0;
+        let mut last_error = String::new();
+        let mut success = false;
+
+        while attempt < MAX_FORCE_CLOSE_ATTEMPTS && !success {
+            attempt += 1;
+            let backoff_ms = (attempt as u64 - 1) * 1000; // 0, 1s, 2s backoff
+            if backoff_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
             }
-        };
 
-        // 3) Round qty to step size
-        let step = rules.get(&symbol).map(|r| r.step_size).unwrap_or(1e-8);
-        let rounded_qty = (actual_qty / step).floor() * step;
+            // 2) Get current balance to determine actual qty to sell
+            let actual_qty = {
+                let base = base_asset_from_symbol(&symbol);
+                if let Ok(acc) = rest.get_account().await {
+                    let balances = acc.get("balances").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    let mut free = 0.0;
+                    for b in balances {
+                        let a = b.get("asset").and_then(|x| x.as_str()).unwrap_or("");
+                        if a == base {
+                            free = parse_f64_str(&b, "free");
+                            break;
+                        }
+                    }
+                    free
+                } else {
+                    qty
+                }
+            };
 
-        if rounded_qty <= 0.0 {
-            // No balance to sell, just clear the position internally
-            let mut s = app.write().await;
-            s.positions.retain(|p| p.list_client_order_id != list_id);
-            s.diagnostics.force_close_count += 1;
-            s.runtime.blocked_reason = "".to_string();
-            push_decision_log(
-                &mut s.diagnostics,
-                DecisionEntry {
-                    ts_ms: now,
-                    symbol: symbol.clone(),
-                    decision: "FORCE_UNSTUCK_CLEARED".into(),
-                    reason: format!("no balance to sell, cleared internally after {}s stuck", duration_ms / 1000),
-                },
-            );
-            drop(s);
-            push_state(app, btx).await;
-            continue;
+            // 3) Round qty to step size
+            let step = rules.get(&symbol).map(|r| r.step_size).unwrap_or(1e-8);
+            let rounded_qty = (actual_qty / step).floor() * step;
+
+            if rounded_qty <= 0.0 {
+                // No balance to sell, just clear the position internally
+                let mut s = app.write().await;
+                s.positions.retain(|p| p.list_client_order_id != list_id);
+                s.diagnostics.force_close_count += 1;
+                s.runtime.blocked_reason.clear();
+                push_decision_log(
+                    &mut s.diagnostics,
+                    DecisionEntry {
+                        ts_ms: Utc::now().timestamp_millis(),
+                        symbol: symbol.clone(),
+                        decision: "FORCE_UNSTUCK_CLEARED".into(),
+                        reason: format!("no balance to sell, cleared internally ({})", trigger_reason),
+                    },
+                );
+                drop(s);
+                push_state(app, btx).await;
+                success = true;
+                break;
+            }
+
+            // 4) Force close with MARKET (always use MARKET for reliability)
+            let force_cid = format!("FORCE_{}", uuid::Uuid::new_v4().to_string().replace("-", "")[..16].to_string());
+            let result = rest.place_market_sell(&symbol, rounded_qty, &force_cid).await;
+
+            match result {
+                Ok(order_resp) => {
+                    // 5) Poll until filled or timeout
+                    let order_id = order_resp.get("orderId").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let filled = poll_order_until_filled(rest, &symbol, order_id, FORCE_CLOSE_POLL_MAX_WAIT_MS).await;
+                    
+                    let mut s = app.write().await;
+                    if filled {
+                        // Successfully filled - remove position
+                        s.positions.retain(|p| p.list_client_order_id != list_id);
+                        s.diagnostics.force_close_count += 1;
+                        s.runtime.blocked_reason.clear();
+                        push_decision_log(
+                            &mut s.diagnostics,
+                            DecisionEntry {
+                                ts_ms: Utc::now().timestamp_millis(),
+                                symbol: symbol.clone(),
+                                decision: "FORCE_UNSTUCK_FILLED".into(),
+                                reason: format!("MARKET sell qty={:.8} filled (attempt {}, {})", rounded_qty, attempt, trigger_reason),
+                            },
+                        );
+                        success = true;
+                    } else {
+                        // Update position with force-close info (not yet confirmed filled)
+                        for p in s.positions.iter_mut() {
+                            if p.list_client_order_id == list_id {
+                                p.force_closed = true;
+                                p.exit_attempts += 1;
+                                p.last_exit_action = format!("FORCE_CLOSE_{}_PENDING", force_mode);
+                                break;
+                            }
+                        }
+                        push_decision_log(
+                            &mut s.diagnostics,
+                            DecisionEntry {
+                                ts_ms: Utc::now().timestamp_millis(),
+                                symbol: symbol.clone(),
+                                decision: format!("FORCE_UNSTUCK_{}_PENDING", force_mode),
+                                reason: format!("MARKET sell placed, polling timed out (attempt {})", attempt),
+                            },
+                        );
+                        // Consider it a success since order was placed - reconcile will clean up
+                        success = true;
+                    }
+                    drop(s);
+                    push_state(app, btx).await;
+                }
+                Err(e) => {
+                    last_error = format!("{e:#}");
+                    let mut s = app.write().await;
+                    for p in s.positions.iter_mut() {
+                        if p.list_client_order_id == list_id {
+                            p.exit_attempts += 1;
+                            p.last_exit_error = last_error.clone();
+                            break;
+                        }
+                    }
+                    push_decision_log(
+                        &mut s.diagnostics,
+                        DecisionEntry {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            symbol: symbol.clone(),
+                            decision: "FORCE_UNSTUCK_ERR".into(),
+                            reason: format!("attempt {}/{}: {}", attempt, MAX_FORCE_CLOSE_ATTEMPTS, last_error),
+                        },
+                    );
+                    drop(s);
+                    push_state(app, btx).await;
+                    warn!("FORCE_UNSTUCK attempt {}/{} failed for {}: {}", attempt, MAX_FORCE_CLOSE_ATTEMPTS, symbol, last_error);
+                }
+            }
         }
 
-        // 4) Force close with MARKET or IOC
-        let force_cid = format!("FORCE_{}", uuid::Uuid::new_v4().to_string().replace("-", "")[..16].to_string());
-        let result = if force_mode == "IOC" {
-            rest.place_limit_sell_ioc(&symbol, rounded_qty, 0.0, &force_cid).await
-        } else {
-            rest.place_market_sell(&symbol, rounded_qty, &force_cid).await
-        };
-
-        match result {
-            Ok(_) => {
-                let mut s = app.write().await;
-                // Update position with force-close info
-                for p in s.positions.iter_mut() {
-                    if p.list_client_order_id == list_id {
-                        p.force_closed = true;
-                        p.exit_attempts += 1;
-                        p.last_exit_action = format!("FORCE_CLOSE_{}", force_mode);
-                        p.last_exit_error.clear();
-                        break;
-                    }
-                }
-                s.diagnostics.force_close_count += 1;
-                s.runtime.blocked_reason = "FORCE_CLOSE_TIMEOUT".to_string();
-                push_decision_log(
-                    &mut s.diagnostics,
-                    DecisionEntry {
-                        ts_ms: now,
-                        symbol: symbol.clone(),
-                        decision: format!("FORCE_UNSTUCK_{}", force_mode),
-                        reason: format!("forced {} sell qty={:.8} after {}s stuck", force_mode, rounded_qty, duration_ms / 1000),
-                    },
-                );
-                drop(s);
-                push_state(app, btx).await;
-            }
-            Err(e) => {
-                let mut s = app.write().await;
-                for p in s.positions.iter_mut() {
-                    if p.list_client_order_id == list_id {
-                        p.exit_attempts += 1;
-                        p.last_exit_error = format!("{e:#}");
-                        break;
-                    }
-                }
-                push_decision_log(
-                    &mut s.diagnostics,
-                    DecisionEntry {
-                        ts_ms: now,
-                        symbol: symbol.clone(),
-                        decision: "FORCE_UNSTUCK_ERR".into(),
-                        reason: format!("{e:#}"),
-                    },
-                );
-                drop(s);
-                push_state(app, btx).await;
-                warn!("FORCE_UNSTUCK failed for {}: {e:#}", symbol);
-            }
+        if !success {
+            warn!("FORCE_UNSTUCK: all {} attempts failed for {}: {}", MAX_FORCE_CLOSE_ATTEMPTS, symbol, last_error);
         }
     }
 
     Ok(())
+}
+
+/// Poll an order until it's filled or timeout.
+async fn poll_order_until_filled(
+    rest: &crate::binance_rest::BinanceRest,
+    symbol: &str,
+    order_id: i64,
+    max_wait_ms: u64,
+) -> bool {
+    if order_id == 0 {
+        return false;
+    }
+    
+    let start = std::time::Instant::now();
+    let max_wait = std::time::Duration::from_millis(max_wait_ms);
+    
+    while start.elapsed() < max_wait {
+        if let Ok(order) = rest.get_order(symbol, order_id).await {
+            let status = order.get("status").and_then(|x| x.as_str()).unwrap_or("");
+            if status == "FILLED" {
+                return true;
+            }
+            if status == "CANCELED" || status == "REJECTED" || status == "EXPIRED" {
+                return false;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(FORCE_CLOSE_POLL_INTERVAL_MS)).await;
+    }
+    
+    false
 }
 
 // =============================================================================
@@ -5412,7 +5497,7 @@ async fn try_trade(
             if stage != "WORKING" {
                 continue;
             }
-            if let Ok(o) = rest.get_order(&sym, &cid).await {
+            if let Ok(o) = rest.get_order_by_client_id(&sym, &cid).await {
                 let st = o.get("status").and_then(|x| x.as_str()).unwrap_or("");
                 if st == "FILLED" {
                     let mut s = app.write().await;
@@ -5667,7 +5752,7 @@ async fn try_trade(
         let mut filled = false;
         let mut exec_qty = 0.0;
         while Utc::now().timestamp_millis() < deadline {
-            if let Ok(o) = rest.get_order(&symbol, &working_id).await {
+            if let Ok(o) = rest.get_order_by_client_id(&symbol, &working_id).await {
                 let st = o.get("status").and_then(|x| x.as_str()).unwrap_or("");
                 exec_qty = o
                     .get("executedQty")
