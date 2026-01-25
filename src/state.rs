@@ -106,6 +106,18 @@ pub struct Diagnostics {
     /// Per-symbol position state summary for UI clarity.
     #[serde(default)]
     pub position_states: HashMap<String, PositionStateInfo>,
+
+    /// Number of ghost positions auto-healed in this session.
+    #[serde(default)]
+    pub ghost_positions_cleared: u64,
+
+    /// Last auto-heal watchdog run timestamp (ms since epoch).
+    #[serde(default)]
+    pub auto_heal_last_run_ms: i64,
+
+    /// Last auto-heal action taken (if any).
+    #[serde(default)]
+    pub auto_heal_last_action: String,
 }
 
 fn default_ws_mode() -> String {
@@ -515,4 +527,58 @@ pub struct PanicRequest {
     pub mode: String,           // "cancel" | "flatten"
     pub include_manual: bool,   // if true, also sell manual holdings for tracked symbols
     pub ts_ms: i64,
+}
+
+/// Response from reconcile endpoint with detailed actions taken.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReconcileResponse {
+    /// Whether any changes were applied.
+    pub applied: bool,
+    /// List of actions taken during reconciliation.
+    pub actions: Vec<String>,
+    /// Reasons for each action.
+    pub reasons: Vec<String>,
+    /// Number of ghost positions cleared.
+    pub ghost_positions_cleared: u32,
+    /// Number of positions synced.
+    pub positions_synced: u32,
+    /// Timestamp of reconciliation (ms since epoch).
+    pub ts_ms: i64,
+    /// Any errors encountered (non-fatal).
+    pub errors: Vec<String>,
+}
+
+/// Exchange snapshot for debugging (no secrets).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ExchangeSnapshot {
+    /// Number of open orders across all symbols.
+    pub open_orders_count: u32,
+    /// Number of OCO order lists.
+    pub oco_orders_count: u32,
+    /// Balances for configured symbols (base asset -> {free, locked, total}).
+    pub balances: HashMap<String, BalanceInfo>,
+    /// Latest trade timestamps per symbol.
+    pub latest_trade_ms: HashMap<String, i64>,
+    /// Current WS mode ("WS" or "REST_FALLBACK").
+    pub ws_mode: String,
+    /// Last successful reconcile timestamp.
+    pub reconcile_last_ok_ms: i64,
+    /// Last reconcile error (if any).
+    pub reconcile_last_error: String,
+    /// Number of local positions.
+    pub local_positions_count: u32,
+    /// Local position symbols.
+    pub local_position_symbols: Vec<String>,
+    /// Timestamp of this snapshot.
+    pub snapshot_ts_ms: i64,
+    /// Ghost position candidates (local position but no Binance holding).
+    pub ghost_candidates: Vec<String>,
+}
+
+/// Balance info for a single asset.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BalanceInfo {
+    pub free: f64,
+    pub locked: f64,
+    pub total: f64,
 }
