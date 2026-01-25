@@ -408,6 +408,10 @@ pub fn router(
                 }
             }),
         )
+        // Debug endpoint: Exchange snapshot for SRE diagnostics (no secrets)
+        .route("/api/debug/exchange_snapshot", get(api_debug_exchange_snapshot))
+        // Debug endpoint: Ghost position diagnostics
+        .route("/api/debug/ghost_check", get(api_debug_ghost_check))
         .with_state(StateWrap {
             app,
             tx,
@@ -460,6 +464,162 @@ async fn api_state(State(st): State<StateWrap>) -> Response {
         }
     };
 
+    let mut res = (StatusCode::OK, txt).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    res
+}
+
+/// Debug endpoint: Exchange snapshot for SRE diagnostics (no secrets).
+/// Returns current state of positions, reconcile status, and ghost position diagnostics.
+async fn api_debug_exchange_snapshot(State(st): State<StateWrap>) -> Response {
+    let now = chrono::Utc::now().timestamp_millis();
+    
+    let snapshot = match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        st.app.read().await.clone()
+    })
+    .await
+    {
+        Ok(snap) => snap,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "timeout reading state").into_response();
+        }
+    };
+    
+    // Build exchange snapshot (no secrets)
+    let mut balances: std::collections::HashMap<String, crate::state::BalanceInfo> = std::collections::HashMap::new();
+    for (sym, market) in &snapshot.markets {
+        let base = sym.strip_suffix("USDT").unwrap_or(sym);
+        balances.insert(base.to_string(), crate::state::BalanceInfo {
+            free: market.base_free,
+            locked: market.base_locked,
+            total: market.base_total,
+        });
+    }
+    
+    let local_position_symbols: Vec<String> = snapshot.positions.iter().map(|p| p.symbol.clone()).collect();
+    
+    // Identify ghost candidates (local position but no holding)
+    let mut ghost_candidates: Vec<String> = Vec::new();
+    for p in &snapshot.positions {
+        if let Some(market) = snapshot.markets.get(&p.symbol) {
+            if market.base_total < 0.00001 && market.open_sell_orders_count == 0 {
+                ghost_candidates.push(p.symbol.clone());
+            }
+        }
+    }
+    
+    let exchange_snapshot = crate::state::ExchangeSnapshot {
+        open_orders_count: snapshot.markets.values().map(|m| m.open_orders_count).sum(),
+        oco_orders_count: 0, // Would need REST call to get this
+        balances,
+        latest_trade_ms: std::collections::HashMap::new(), // Would need REST call
+        ws_mode: snapshot.diagnostics.ws_mode.clone(),
+        reconcile_last_ok_ms: snapshot.diagnostics.reconcile_last_ok_ms,
+        reconcile_last_error: snapshot.diagnostics.reconcile_last_error.clone(),
+        local_positions_count: snapshot.positions.len() as u32,
+        local_position_symbols,
+        snapshot_ts_ms: now,
+        ghost_candidates,
+    };
+    
+    let txt = serde_json::to_string(&exchange_snapshot).unwrap_or_else(|_| "{}".into());
+    let mut res = (StatusCode::OK, txt).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    res
+}
+
+/// Debug endpoint: Ghost position check with detailed diagnostics.
+/// Returns detailed information about each position and whether it might be a ghost.
+async fn api_debug_ghost_check(State(st): State<StateWrap>) -> Response {
+    let now = chrono::Utc::now().timestamp_millis();
+    
+    let snapshot = match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        st.app.read().await.clone()
+    })
+    .await
+    {
+        Ok(snap) => snap,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "timeout reading state").into_response();
+        }
+    };
+    
+    #[derive(serde::Serialize)]
+    struct GhostCheckResult {
+        ts_ms: i64,
+        positions_count: usize,
+        ghost_positions_cleared_total: u64,
+        auto_heal_last_run_ms: i64,
+        auto_heal_last_action: String,
+        positions: Vec<PositionGhostInfo>,
+    }
+    
+    #[derive(serde::Serialize)]
+    struct PositionGhostInfo {
+        symbol: String,
+        stage: String,
+        age_minutes: i64,
+        base_free: f64,
+        base_locked: f64,
+        base_total: f64,
+        open_orders_count: u32,
+        open_sell_orders_count: u32,
+        is_ghost_candidate: bool,
+        ghost_reason: String,
+    }
+    
+    let mut positions_info: Vec<PositionGhostInfo> = Vec::new();
+    
+    for p in &snapshot.positions {
+        let age_ms = now - p.opened_at_ms;
+        let age_minutes = age_ms / 60_000;
+        
+        let (base_free, base_locked, base_total, open_orders_count, open_sell_orders_count) = 
+            if let Some(market) = snapshot.markets.get(&p.symbol) {
+                (market.base_free, market.base_locked, market.base_total, market.open_orders_count, market.open_sell_orders_count)
+            } else {
+                (0.0, 0.0, 0.0, 0, 0)
+            };
+        
+        let is_ghost_candidate = base_total < 0.00001 && open_sell_orders_count == 0;
+        let ghost_reason = if is_ghost_candidate {
+            format!("base_total={:.8} < 0.00001 AND open_sell_orders_count=0", base_total)
+        } else if base_total < 0.00001 {
+            format!("base_total={:.8} < 0.00001 but has {} open sell orders", base_total, open_sell_orders_count)
+        } else {
+            format!("has holding: base_total={:.8}", base_total)
+        };
+        
+        positions_info.push(PositionGhostInfo {
+            symbol: p.symbol.clone(),
+            stage: p.stage.clone(),
+            age_minutes,
+            base_free,
+            base_locked,
+            base_total,
+            open_orders_count,
+            open_sell_orders_count,
+            is_ghost_candidate,
+            ghost_reason,
+        });
+    }
+    
+    let result = GhostCheckResult {
+        ts_ms: now,
+        positions_count: snapshot.positions.len(),
+        ghost_positions_cleared_total: snapshot.diagnostics.ghost_positions_cleared,
+        auto_heal_last_run_ms: snapshot.diagnostics.auto_heal_last_run_ms,
+        auto_heal_last_action: snapshot.diagnostics.auto_heal_last_action.clone(),
+        positions: positions_info,
+    };
+    
+    let txt = serde_json::to_string(&result).unwrap_or_else(|_| "{}".into());
     let mut res = (StatusCode::OK, txt).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,

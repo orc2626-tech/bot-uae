@@ -644,6 +644,25 @@ impl BinanceRest {
         self.post_signed("/api/v3/orderList/otoco", params).await
     }
 
+    /// GET /api/v3/myTrades - Get recent trades for a symbol (signed).
+    /// Used for ghost position detection to confirm if a position was closed.
+    pub async fn get_my_trades(&self, symbol: &str, limit: u16) -> anyhow::Result<serde_json::Value> {
+        self.get_signed(
+            "/api/v3/myTrades",
+            vec![
+                ("symbol".into(), symbol.into()),
+                ("limit".into(), limit.to_string()),
+            ],
+        )
+        .await
+    }
+
+    /// GET /api/v3/openOrderList - Get all open OCO order lists (signed).
+    /// Used for exchange snapshot debugging.
+    pub async fn get_open_order_lists(&self) -> anyhow::Result<serde_json::Value> {
+        self.get_signed("/api/v3/openOrderList", vec![]).await
+    }
+
     pub fn wsapi_signature(&self, payload_qs: &str) -> String {
         self.sign(payload_qs)
     }
